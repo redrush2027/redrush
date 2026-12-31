@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+:root {
+  --platform-navy: #0a1628;
+  --platform-blue: #2563eb;
+  --platform-cyan: #06b6d4;
+  --brand-primary: #050a32;
+  --brand-accent: #f00018;
+  --surface: #ffffff;
+  --canvas: #f5f6fa;
+  --border-subtle: #e4e7f0;
+}
+
+html,
+body {
+  max-width: 100vw;
+  overflow-x: hidden;
+  background-color: var(--canvas);
+  color: #0f172a;
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior-y: none;
+}
+
+button,
+a,
+select,
+input {
+  touch-action: manipulation;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Native-style horizontal pill scroller without visible scrollbars */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+  }
+}

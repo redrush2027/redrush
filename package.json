@@ -1,0 +1,18 @@
+{
+  "name": "rentcot-resort-os",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Rentcot Resort & Event Management Operating System — Multi-tenant Hospitality SaaS",
+  "scripts": {
+    "dev": "pnpm --parallel --filter @rentcot/api --filter @rentcot/web dev",
+    "dev:api": "pnpm --filter @rentcot/api dev",
+    "dev:web": "pnpm --filter @rentcot/web dev",
+    "build": "pnpm --filter @rentcot/shared build && pnpm --filter @rentcot/api build && pnpm --filter @rentcot/web build",
+    "test": "pnpm --filter @rentcot/shared test && pnpm --filter @rentcot/api test",
+    "typecheck": "pnpm --filter @rentcot/shared typecheck && pnpm --filter @rentcot/api typecheck && pnpm --filter @rentcot/web typecheck"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  }
+}
