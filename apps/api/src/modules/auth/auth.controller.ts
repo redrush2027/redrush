@@ -41,6 +41,11 @@ export class AuthController {
     private readonly audit: AuditService,
   ) {}
 
+  @Get('health')
+  async health() {
+    return this.db.healthCheck();
+  }
+
   @Post('auth/login')
   async login(@Body() body: { email?: string; password?: string }, @Req() req: any) {
     const email = body.email?.trim().toLowerCase();

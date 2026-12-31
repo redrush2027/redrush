@@ -1,6 +1,6 @@
-import { Injectable, OnModuleInit, OnModuleDestroy, Logger } from '@nestjs/common';
+import { Injectable, OnModuleInit, OnModuleDestroy, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { Pool, PoolClient, types } from 'pg';
-import { PGlite } from '@electric-sql/pglite';
+import type { PGlite } from '@electric-sql/pglite';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -18,15 +18,49 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
   private pool: Pool | null = null;
   private pglite: PGlite | null = null;
   private initPromise: Promise<void> | null = null;
+  private initError: string | null = null;
 
   async onModuleInit(): Promise<void> {
+    try {
+      await this.ensureInitialized();
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      this.initError = msg;
+      this.logger.error(`Database initialization failed: ${msg}`);
+      // On Vercel serverless, do not abort NestJS bootstrap with FUNCTION_INVOCATION_FAILED
+      // so routes can return a diagnostic JSON error and retry on the next request.
+      if (!process.env.VERCEL) {
+        throw err;
+      }
+    }
+  }
+
+  private async ensureInitialized(): Promise<void> {
+    if (this.pool || this.pglite) return;
     if (!this.initPromise) {
       this.initPromise = (async () => {
-        await this.connect();
-        await this.runMigrations();
+        try {
+          await this.connect();
+          await this.runMigrations();
+          this.initError = null;
+        } catch (err) {
+          this.initPromise = null;
+          throw err;
+        }
       })();
     }
     return this.initPromise;
+  }
+
+  private async requireReady(): Promise<void> {
+    if (this.pool || this.pglite) return;
+    try {
+      await this.ensureInitialized();
+    } catch (err: any) {
+      const msg = err?.message || this.initError || 'Database unavailable';
+      this.initError = msg;
+      throw new ServiceUnavailableException(`Database connection failed: ${msg}`);
+    }
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -56,7 +90,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
 
       this.pool = new Pool({
         connectionString: dbUrl,
-        max: Number(process.env.PG_POOL_MAX || 15),
+        max: Number(process.env.PG_POOL_MAX || (process.env.VERCEL ? 3 : 15)),
         idleTimeoutMillis: 30_000,
         connectionTimeoutMillis: 10_000,
         ssl: useSsl ? { rejectUnauthorized: false } : undefined,
@@ -67,9 +101,23 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
         this.logger.error(`Unexpected idle PostgreSQL client error: ${err.message}`);
       });
 
-      await this.pool.query('SELECT 1');
+      try {
+        await this.pool.query('SELECT 1');
+      } catch (err) {
+        await this.pool.end().catch(() => {});
+        this.pool = null;
+        throw err;
+      }
       this.logger.log(`Connected to PostgreSQL via DATABASE_URL (SSL: ${useSsl ? 'enabled' : 'disabled'})`);
     } else {
+      if (process.env.VERCEL) {
+        throw new Error(
+          'DATABASE_URL environment variable is not set on Vercel. Add your Supabase IPv4 Session/Transaction Pooler URI in Vercel Settings -> Environment Variables.',
+        );
+      }
+      // Lazy-load PGlite only for local embedded dev/testing so serverless cold starts never load WASM
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { PGlite } = require('@electric-sql/pglite');
       const dataDir = process.env.PGLITE_DATA_DIR || path.resolve(process.cwd(), '../../.data/rentcot-pg');
       if (dataDir === 'memory://') {
         this.pglite = new PGlite();
@@ -79,7 +127,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
         this.pglite = new PGlite(dataDir);
         this.logger.log(`Initialized persistent embedded PostgreSQL 17 (PGlite) at ${dataDir}`);
       }
-      await this.pglite.waitReady;
+      await this.pglite!.waitReady;
     }
   }
 
@@ -120,6 +168,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
   }
 
   async execRaw(sql: string): Promise<void> {
+    await this.requireReady();
     if (this.pool) {
       await this.pool.query(sql);
     } else if (this.pglite) {
@@ -131,6 +180,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
     sql: string,
     params: any[] = [],
   ): Promise<{ rows: T[]; rowCount: number }> {
+    await this.requireReady();
     if (this.pool) {
       const res = await this.pool.query(sql, params);
       return { rows: res.rows as T[], rowCount: res.rowCount ?? res.rows.length };
@@ -148,6 +198,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
   }
 
   async transaction<T>(fn: (tx: QueryExecutor) => Promise<T>): Promise<T> {
+    await this.requireReady();
     if (this.pool) {
       const client: PoolClient = await this.pool.connect();
       try {

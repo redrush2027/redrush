@@ -27,8 +27,15 @@ export class SeedService implements OnModuleInit {
   constructor(private readonly db: DatabaseService) {}
 
   async onModuleInit(): Promise<void> {
-    await this.db.onModuleInit();
-    await this.seedIfEmpty();
+    try {
+      await this.db.onModuleInit();
+      await this.seedIfEmpty();
+    } catch (err: any) {
+      this.logger.error(`Seed initialization skipped due to database error: ${err?.message || err}`);
+      if (!process.env.VERCEL) {
+        throw err;
+      }
+    }
   }
 
   async seedIfEmpty(): Promise<void> {
@@ -36,7 +43,9 @@ export class SeedService implements OnModuleInit {
       `SELECT id FROM organizations WHERE slug = 'red-rush-ventures'`,
     );
     if (existing) {
-      await this.ensureOperationalStaffLogins(existing.id);
+      if (!process.env.VERCEL) {
+        await this.ensureOperationalStaffLogins(existing.id);
+      }
       this.logger.log('RED RUSH VENTURES organization already seeded.');
       return;
     }

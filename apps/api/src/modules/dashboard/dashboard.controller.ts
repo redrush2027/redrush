@@ -18,11 +18,6 @@ import { calculateOccupancyPercent, toPaise, formatMoney } from '@rentcot/shared
 export class DashboardController {
   constructor(private readonly db: DatabaseService) {}
 
-  @Get('health')
-  async health() {
-    return this.db.healthCheck();
-  }
-
   @Get('dashboard/summary')
   @RequirePermissions('dashboard:view')
   async getSummary(
