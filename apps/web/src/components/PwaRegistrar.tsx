@@ -25,10 +25,11 @@ export function PwaRegistrar() {
 
     // 2. Listen for native install prompt (Chrome / Edge / Android)
     const onBeforeInstall = (e: Event) => {
-      e.preventDefault();
       const dismissed = sessionStorage.getItem('pwa_install_dismissed') === '1';
+      if (dismissed || window.location.pathname === '/login') return;
+      e.preventDefault();
       setDeferredPrompt(e as BeforeInstallPromptEvent);
-      if (!dismissed) setShowInstallBanner(true);
+      setShowInstallBanner(true);
     };
 
     const onInstalled = () => {
