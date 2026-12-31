@@ -183,7 +183,11 @@ export default function SettingsPage() {
     onError: (err: any) => setBanner({ type: 'err', text: err.message || 'Connection test failed' }),
   });
 
-  const apiOrigin = API_BASE.replace(/\/api\/v1\/?$/, '');
+  const apiOrigin = API_BASE.startsWith('http')
+    ? API_BASE.replace(/\/api\/v1\/?$/, '')
+    : typeof window !== 'undefined'
+      ? window.location.origin
+      : '';
   const webhookUrl = `${apiOrigin}${rzpSummary?.webhookPath || '/api/v1/public/booking/webhooks/razorpay'}`;
   const liveDetectedMode = rzpForm.keyId.startsWith('rzp_live_')
     ? 'LIVE'

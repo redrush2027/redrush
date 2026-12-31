@@ -1,5 +1,14 @@
 export const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1';
+  process.env.NEXT_PUBLIC_API_URL || '/api/v1';
+
+export function resolveApiUrl(path: string): string {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  // Server-side calls use the Vercel-injected service binding (API_URL) at runtime
+  if (typeof window === 'undefined' && process.env.API_URL) {
+    return new URL(`/api/v1${normalizedPath}`, process.env.API_URL).toString();
+  }
+  return `${API_BASE}${normalizedPath}`;
+}
 
 const TOKEN_KEY = 'rentcot_access_token';
 const REFRESH_KEY = 'rentcot_refresh_token';
@@ -31,7 +40,7 @@ export async function apiFetch<T = any>(
     if (token) headers.Authorization = `Bearer ${token}`;
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(resolveApiUrl(path), {
     method: options.method || 'GET',
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,

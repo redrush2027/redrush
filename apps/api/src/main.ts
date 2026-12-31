@@ -20,19 +20,24 @@ async function bootstrap() {
 
   app.setGlobalPrefix('api/v1');
 
-  const swaggerConfig = new DocumentBuilder()
-    .setTitle('Rentcot Resort OS API')
-    .setDescription('Multi-tenant Hospitality SaaS API — Initial Tenant: Red Rush Ventures')
-    .setVersion('2.0')
-    .addBearerAuth()
-    .build();
-  const document = SwaggerModule.createDocument(app, swaggerConfig);
-  SwaggerModule.setup('api/docs', app, document);
+  const enableSwagger = process.env.NODE_ENV !== 'production' || process.env.ENABLE_SWAGGER === 'true';
+  if (enableSwagger) {
+    const swaggerConfig = new DocumentBuilder()
+      .setTitle('Rentcot Resort OS API')
+      .setDescription('Multi-tenant Hospitality SaaS API — Initial Tenant: Red Rush Ventures')
+      .setVersion('2.0')
+      .addBearerAuth()
+      .build();
+    const document = SwaggerModule.createDocument(app, swaggerConfig);
+    SwaggerModule.setup('api/docs', app, document);
+  }
 
   const port = Number(process.env.PORT || 4000);
   await app.listen(port);
   console.log(`Rentcot Resort OS API running on http://localhost:${port}/api/v1`);
-  console.log(`OpenAPI Swagger Docs at http://localhost:${port}/api/docs`);
+  if (enableSwagger) {
+    console.log(`OpenAPI Swagger Docs at http://localhost:${port}/api/docs`);
+  }
 }
 
 bootstrap();
