@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "tsc && node --watch dist/main.js",
-    "build": "tsc",
+    "build": "pnpm --filter @rentcot/shared build && tsc",
     "start": "node dist/main.js",
     "typecheck": "tsc --noEmit",
     "test": "tsc && tsx --test --test-force-exit test/api.integration.test.ts test/razorpay.scenarios.test.ts"
