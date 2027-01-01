@@ -7,6 +7,23 @@ import * as path from 'path';
 // Preserve PostgreSQL DATE (OID 1082) as exact 'YYYY-MM-DD' strings to prevent UTC/IST timezone day-shifts
 types.setTypeParser(1082, (val: string) => val);
 
+function normalizeDatabaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/^['"]|['"]$/g, '');
+  const match = trimmed.match(/^(postgres(?:ql)?:\/\/)([^:/?#]+):(.+)@([^/@?#]+(?::\d+)?)(\/.*)?$/i);
+  if (!match) return trimmed;
+  const [, protocol, user, rawPass, host, rest = ''] = match;
+  let safePass = rawPass;
+  try {
+    // Only re-encode if password contains raw URL-breaking characters
+    if (/[@#$:/?&\s]/.test(rawPass)) {
+      safePass = encodeURIComponent(decodeURIComponent(rawPass));
+    }
+  } catch {
+    safePass = encodeURIComponent(rawPass);
+  }
+  return `${protocol}${user}:${safePass}@${host}${rest}`;
+}
+
 export interface QueryExecutor {
   query<T = Record<string, any>>(sql: string, params?: any[]): Promise<{ rows: T[]; rowCount: number }>;
   queryOne<T = Record<string, any>>(sql: string, params?: any[]): Promise<T | null>;
@@ -75,8 +92,9 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
   }
 
   private async connect(): Promise<void> {
-    const dbUrl = process.env.DATABASE_URL?.trim();
-    if (dbUrl) {
+    const rawDbUrl = process.env.DATABASE_URL?.trim();
+    if (rawDbUrl) {
+      const dbUrl = normalizeDatabaseUrl(rawDbUrl);
       const isLocal =
         dbUrl.includes('localhost') ||
         dbUrl.includes('127.0.0.1') ||
