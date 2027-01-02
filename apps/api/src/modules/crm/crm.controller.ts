@@ -43,7 +43,9 @@ export class CrmController {
     const rows = await this.db.query(
       `SELECT g.*,
               (SELECT COUNT(*)::int FROM reservations r WHERE r.guest_id = g.id) AS total_visits,
-              (SELECT COALESCE(SUM(p.amount), 0) FROM payments p WHERE p.guest_id = g.id AND p.status = 'paid') AS total_spent
+              (SELECT COUNT(*)::int FROM reservations r WHERE r.guest_id = g.id) >= 2 AS is_repeat_guest,
+              (SELECT COALESCE(SUM(p.amount), 0) FROM payments p WHERE p.guest_id = g.id AND p.status = 'paid') AS total_spent,
+              (SELECT ROUND(AVG(f.rating)::numeric, 1) FROM feedback f WHERE f.guest_id = g.id) AS avg_rating
        FROM guests g
        WHERE ${where}
        ORDER BY g.created_at DESC`,
@@ -57,8 +59,8 @@ export class CrmController {
   async createGuest(@CurrentUser() user: AuthUserContext, @Body() body: any) {
     if (!body.fullName || !body.mobile) throw new BadRequestException('fullName and mobile are required');
     const row = await this.db.queryOne(
-      `INSERT INTO guests (organization_id, guest_code, full_name, mobile, email, address, city, category, marketing_consent, whatsapp_opt_in, notes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+      `INSERT INTO guests (organization_id, guest_code, full_name, mobile, email, address, city, category, marketing_consent, whatsapp_opt_in, notes, preferences)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb) RETURNING *`,
       [
         user.organizationId,
         generateCode('RRG'),
@@ -71,9 +73,47 @@ export class CrmController {
         Boolean(body.marketingConsent),
         Boolean(body.whatsappOptIn),
         body.notes || null,
+        JSON.stringify(body.preferences || {}),
       ],
     );
     return { guest: row };
+  }
+
+  @Patch('guests/:id')
+  @RequirePermissions('crm:edit')
+  async updateGuest(@CurrentUser() user: AuthUserContext, @Param('id') id: string, @Body() body: any) {
+    const updated = await this.db.queryOne(
+      `UPDATE guests
+       SET full_name = COALESCE($1, full_name),
+           mobile = COALESCE($2, mobile),
+           email = COALESCE($3, email),
+           city = COALESCE($4, city),
+           address = COALESCE($5, address),
+           category = COALESCE($6, category),
+           marketing_consent = COALESCE($7, marketing_consent),
+           whatsapp_opt_in = COALESCE($8, whatsapp_opt_in),
+           notes = COALESCE($9, notes),
+           preferences = COALESCE($10::jsonb, preferences),
+           updated_at = NOW()
+       WHERE id = $11 AND organization_id = $12
+       RETURNING *`,
+      [
+        body.fullName?.trim() ?? null,
+        body.mobile?.trim() ?? null,
+        body.email?.trim() ?? null,
+        body.city ?? null,
+        body.address ?? null,
+        body.category ?? null,
+        body.marketingConsent ?? null,
+        body.whatsappOptIn ?? null,
+        body.notes ?? null,
+        body.preferences ? JSON.stringify(body.preferences) : null,
+        id,
+        user.organizationId,
+      ],
+    );
+    if (!updated) throw new NotFoundException('Guest not found');
+    return { guest: updated };
   }
 
   @Get('guests/:id/history')
@@ -212,12 +252,21 @@ export class CrmController {
        ORDER BY f.created_at DESC`,
       [user.organizationId, pids],
     );
-    return { feedback: rows.rows };
+    const items = rows.rows;
+    const totalReviews = items.length;
+    const avgRating = totalReviews > 0 ? Number((items.reduce((s, r) => s + Number(r.rating || 0), 0) / totalReviews).toFixed(1)) : 0;
+    const complaintsCount = items.filter((r) => r.is_complaint).length;
+    const positivePercent = totalReviews > 0 ? Math.round((items.filter((r) => Number(r.rating || 0) >= 4).length / totalReviews) * 100) : 100;
+    return {
+      feedback: items,
+      summary: { totalReviews, avgRating, complaintsCount, positivePercent },
+    };
   }
 
   @Post('feedback')
   @RequirePermissions('crm:create')
   async createFeedback(@CurrentUser() user: AuthUserContext, @Body() body: any) {
+    if (!body.propertyId) throw new BadRequestException('propertyId is required');
     const row = await this.db.queryOne(
       `INSERT INTO feedback (organization_id, property_id, guest_id, reservation_id, rating, comments, is_complaint)
        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
@@ -232,5 +281,107 @@ export class CrmController {
       ],
     );
     return { feedback: row };
+  }
+
+  // Promotional Campaign Records
+  @Get('campaigns')
+  @RequirePermissions('crm:view')
+  async listCampaigns(@CurrentUser() user: AuthUserContext) {
+    const rows = await this.db.query(
+      `SELECT c.*, p.name AS property_name
+       FROM promotional_campaigns c
+       LEFT JOIN properties p ON p.id = c.property_id
+       WHERE c.organization_id = $1
+       ORDER BY c.created_at DESC`,
+      [user.organizationId],
+    );
+    return { campaigns: rows.rows };
+  }
+
+  @Post('campaigns')
+  @RequirePermissions('crm:create')
+  async createCampaign(@CurrentUser() user: AuthUserContext, @Body() body: any) {
+    if (!body.name || !body.message) throw new BadRequestException('name and message are required');
+    const row = await this.db.queryOne(
+      `INSERT INTO promotional_campaigns
+         (organization_id, property_id, name, channel, target_segment, promo_code, discount_percent, subject, message, status, scheduled_at, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'draft',$10,$11) RETURNING *`,
+      [
+        user.organizationId,
+        body.propertyId || null,
+        body.name.trim(),
+        body.channel || 'whatsapp',
+        body.targetSegment || 'all',
+        body.promoCode?.trim() || null,
+        Number(body.discountPercent ?? 0),
+        body.subject?.trim() || null,
+        body.message.trim(),
+        body.scheduledAt || null,
+        user.userId,
+      ],
+    );
+    return { campaign: row };
+  }
+
+  @Post('campaigns/:id/send')
+  @RequirePermissions('crm:edit')
+  async sendCampaign(@CurrentUser() user: AuthUserContext, @Param('id') id: string) {
+    const camp = await this.db.queryOne<any>(
+      `SELECT * FROM promotional_campaigns WHERE id = $1 AND organization_id = $2`,
+      [id, user.organizationId],
+    );
+    if (!camp) throw new NotFoundException('Campaign not found');
+
+    const params: any[] = [user.organizationId];
+    let segClause = '';
+    if (camp.target_segment && camp.target_segment !== 'all') {
+      params.push(camp.target_segment);
+      segClause = ` AND category = $${params.length}`;
+    }
+
+    const audience = await this.db.query<any>(
+      `SELECT id, full_name, mobile, email, marketing_consent, whatsapp_opt_in
+       FROM guests
+       WHERE organization_id = $1${segClause}`,
+      params,
+    );
+
+    const eligible = audience.rows.filter((g) =>
+      camp.channel === 'whatsapp' ? g.whatsapp_opt_in || g.marketing_consent : g.marketing_consent,
+    );
+
+    for (const g of eligible) {
+      await this.db.query(
+        `INSERT INTO communication_logs (organization_id, property_id, guest_id, channel, recipient, template_name, message_body, status)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,'sent')`,
+        [
+          user.organizationId,
+          camp.property_id || null,
+          g.id,
+          camp.channel,
+          camp.channel === 'email' ? g.email || g.mobile : g.mobile,
+          camp.promo_code || camp.name,
+          camp.message,
+        ],
+      );
+    }
+
+    const updated = await this.db.queryOne<any>(
+      `UPDATE promotional_campaigns
+       SET status = 'sent', audience_count = $1, sent_count = $2, sent_at = NOW(), updated_at = NOW()
+       WHERE id = $3 RETURNING *`,
+      [audience.rows.length, eligible.length, id],
+    );
+
+    await this.audit.log({
+      organizationId: user.organizationId,
+      userId: user.userId,
+      action: 'send_campaign',
+      module: 'crm',
+      recordId: id,
+      newValue: { audienceCount: audience.rows.length, sentCount: eligible.length },
+    });
+
+    return { campaign: updated };
   }
 }

@@ -379,4 +379,70 @@ test('Cashier Role, Shifts, Store PO/GRN/BOM, Accounting & Admin User Governance
     assert.ok(billing.data.accounting.mrr > 0);
     assert.ok(Array.isArray(billing.data.revenueByVenture) && billing.data.revenueByVenture.length >= 1);
   });
+
+  await t.test('6. CRM Guest Preferences, History, Feedback Satisfaction & Promotional Campaigns', async () => {
+    const ownerLogin = await api('/auth/login', {
+      method: 'POST',
+      body: { email: 'owner@redrushadventureresort.com', password: 'RedRush@2026!', portal: 'tenant' },
+    });
+    assert.ok(ownerLogin.status === 200 || ownerLogin.status === 201);
+    const token = ownerLogin.data.accessToken;
+    const resortId = ownerLogin.data.user.properties[0].id;
+
+    // Create guest with preferences & marketing consent
+    const gCreate = await api('/crm/guests', {
+      method: 'POST',
+      token,
+      body: {
+        fullName: 'CRM VIP Guest',
+        mobile: '+91 98480 99887',
+        category: 'vip',
+        whatsappOptIn: true,
+        marketingConsent: true,
+        preferences: { roomPreference: 'Lakeside Luxury Cottage', dietary: 'Vegetarian' },
+      },
+    });
+    assert.equal(gCreate.status, 201);
+    const guestId = gCreate.data.guest.id;
+
+    // Update guest preferences
+    const gPatch = await api(`/crm/guests/${guestId}`, {
+      method: 'PATCH',
+      token,
+      body: { preferences: { roomPreference: 'Glamping Tent', dietary: 'Jain' } },
+    });
+    assert.equal(gPatch.status, 200);
+    assert.equal(gPatch.data.guest.preferences.roomPreference, 'Glamping Tent');
+
+    // Log feedback & verify satisfaction summary
+    const fb = await api('/crm/feedback', {
+      method: 'POST',
+      token,
+      body: { propertyId: resortId, guestId, rating: 5, comments: 'Excellent glamping stay!' },
+    });
+    assert.equal(fb.status, 201);
+    const fbList = await api(`/crm/feedback?propertyId=${resortId}`, { token });
+    assert.equal(fbList.status, 200);
+    assert.ok(fbList.data.summary.totalReviews >= 1);
+
+    // Create & send promotional campaign
+    const camp = await api('/crm/campaigns', {
+      method: 'POST',
+      token,
+      body: {
+        propertyId: resortId,
+        name: 'VIP Monsoon Escape',
+        channel: 'whatsapp',
+        targetSegment: 'vip',
+        promoCode: 'VIP15',
+        discountPercent: 15,
+        message: 'Enjoy 15% off your next glamping stay!',
+      },
+    });
+    assert.equal(camp.status, 201);
+    const sent = await api(`/crm/campaigns/${camp.data.campaign.id}/send`, { method: 'POST', token });
+    assert.equal(sent.status, 201);
+    assert.equal(sent.data.campaign.status, 'sent');
+    assert.ok(sent.data.campaign.sent_count >= 1);
+  });
 });
