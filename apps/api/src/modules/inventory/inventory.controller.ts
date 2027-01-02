@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Patch,
+  Delete,
   Param,
   Query,
   Body,
@@ -15,6 +16,7 @@ import * as crypto from 'crypto';
 import { DatabaseService } from '../../core/database.service';
 import { AuditService } from '../../core/audit.service';
 import { generateCode } from '../../core/crypto.util';
+import { toPaise, formatMoney } from '@rentcot/shared';
 import {
   JwtAuthGuard,
   PermissionsGuard,
@@ -310,6 +312,52 @@ export class InventoryController {
             user.userId,
           ],
         );
+
+        // Credit destination property stock (match by SKU or auto-create item at destination property)
+        let dstItem = await tx.queryOne<any>(
+          `SELECT * FROM inventory_items WHERE organization_id = $1 AND property_id = $2 AND sku = $3 FOR UPDATE`,
+          [user.organizationId, tr.to_property_id, srcItem.sku],
+        );
+        if (!dstItem) {
+          dstItem = await tx.queryOne<any>(
+            `INSERT INTO inventory_items
+             (organization_id, property_id, sku, name, description, unit, purchase_price, current_stock, min_stock, reorder_level, qr_token)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,0,$8,$9,$10) RETURNING *`,
+            [
+              user.organizationId,
+              tr.to_property_id,
+              srcItem.sku,
+              srcItem.name,
+              srcItem.description,
+              srcItem.unit,
+              srcItem.purchase_price,
+              srcItem.min_stock,
+              srcItem.reorder_level,
+              `RR-QR-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
+            ],
+          );
+        }
+        const newDstBalance = Number(dstItem.current_stock) + Number(line.quantity);
+        await tx.query(`UPDATE inventory_items SET current_stock = $1, updated_at = NOW() WHERE id = $2`, [
+          newDstBalance,
+          dstItem.id,
+        ]);
+        await tx.query(
+          `INSERT INTO inventory_transactions
+           (organization_id, property_id, item_id, transaction_type, quantity_delta, balance_after, unit_cost, reference_type, reference_id, notes, created_by)
+           VALUES ($1,$2,$3,'transfer_received',$4,$5,$6,'stock_transfer',$7,$8,$9)`,
+          [
+            user.organizationId,
+            tr.to_property_id,
+            dstItem.id,
+            Number(line.quantity),
+            newDstBalance,
+            srcItem.purchase_price,
+            tr.id,
+            `Transfer ${tr.transfer_number} received`,
+            user.userId,
+          ],
+        );
       }
 
       const updated = await tx.queryOne(
@@ -318,5 +366,298 @@ export class InventoryController {
       );
       return { transfer: updated };
     });
+  }
+
+  // ============================================================================
+  // SUPPLIERS, PURCHASE ORDERS (PO) & GOODS RECEIPT NOTE (GRN)
+  // ============================================================================
+  @Get('suppliers')
+  @RequirePermissions('inventory:view')
+  async listSuppliers(@CurrentUser() user: AuthUserContext) {
+    const rows = await this.db.query(
+      `SELECT s.*,
+              (SELECT COUNT(*)::int FROM purchase_orders po WHERE po.supplier_id = s.id) AS po_count,
+              (SELECT COALESCE(SUM(po.total_amount), 0) FROM purchase_orders po WHERE po.supplier_id = s.id AND po.status = 'received') AS total_purchased
+       FROM suppliers s
+       WHERE s.organization_id = $1
+       ORDER BY s.name ASC`,
+      [user.organizationId],
+    );
+    return { suppliers: rows.rows };
+  }
+
+  @Post('suppliers')
+  @RequirePermissions('inventory:create')
+  async createSupplier(
+    @CurrentUser() user: AuthUserContext,
+    @Body() body: { name: string; contactPerson?: string; phone?: string; email?: string; gstin?: string; address?: string },
+  ) {
+    if (!body.name?.trim()) throw new BadRequestException('Supplier name is required');
+    const row = await this.db.queryOne(
+      `INSERT INTO suppliers (organization_id, name, contact_person, phone, email, gstin, address)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [
+        user.organizationId,
+        body.name.trim(),
+        body.contactPerson?.trim() || null,
+        body.phone?.trim() || null,
+        body.email?.trim() || null,
+        body.gstin?.trim() || null,
+        body.address?.trim() || null,
+      ],
+    );
+    return { supplier: row };
+  }
+
+  @Get('purchase-orders')
+  @RequirePermissions('inventory:view')
+  async listPurchaseOrders(@CurrentUser() user: AuthUserContext, @Query('propertyId') propertyId?: string) {
+    const pids = resolveScopedPropertyIds(user, propertyId);
+    const rows = await this.db.query(
+      `SELECT po.*, s.name AS supplier_name, s.gstin AS supplier_gstin, p.name AS property_name,
+              COALESCE(
+                JSON_AGG(JSON_BUILD_OBJECT('id', poi.id, 'itemId', poi.item_id, 'itemName', poi.item_name,
+                  'quantityOrdered', poi.quantity_ordered, 'quantityReceived', poi.quantity_received,
+                  'unitCost', poi.unit_cost, 'taxRatePercent', poi.tax_rate_percent, 'lineTotal', poi.line_total))
+                FILTER (WHERE poi.id IS NOT NULL), '[]'::json
+              ) AS items
+       FROM purchase_orders po
+       JOIN suppliers s ON s.id = po.supplier_id
+       JOIN properties p ON p.id = po.property_id
+       LEFT JOIN purchase_order_items poi ON poi.purchase_order_id = po.id
+       WHERE po.organization_id = $1 AND po.property_id = ANY($2::uuid[])
+       GROUP BY po.id, s.name, s.gstin, p.name
+       ORDER BY po.created_at DESC LIMIT 100`,
+      [user.organizationId, pids],
+    );
+    return { purchaseOrders: rows.rows };
+  }
+
+  @Post('purchase-orders')
+  @RequirePermissions('inventory:create')
+  async createPurchaseOrder(
+    @CurrentUser() user: AuthUserContext,
+    @Body()
+    body: {
+      propertyId: string;
+      supplierId: string;
+      expectedDate?: string;
+      notes?: string;
+      items: Array<{ itemId: string; quantity: number; unitCost?: number; taxRatePercent?: number }>;
+    },
+  ) {
+    const propertyId = assertSinglePropertyAccess(user, body.propertyId);
+    if (!body.supplierId || !body.items || body.items.length === 0) {
+      throw new BadRequestException('supplierId and at least one line item are required');
+    }
+
+    const po = await this.db.transaction(async (tx) => {
+      let subtotalPaise = 0;
+      let taxPaise = 0;
+      const lines: Array<{ item: any; qty: number; unitCostPaise: number; taxRate: number; lineTotalPaise: number }> = [];
+
+      for (const l of body.items) {
+        const invItem = await tx.queryOne<any>(
+          `SELECT * FROM inventory_items WHERE id = $1 AND property_id = $2 AND organization_id = $3`,
+          [l.itemId, propertyId, user.organizationId],
+        );
+        if (!invItem) throw new NotFoundException(`Inventory item ${l.itemId} not found`);
+        const qty = Number(l.quantity);
+        if (qty <= 0) throw new BadRequestException('Item quantity must be positive');
+        const unitCostPaise = toPaise(l.unitCost !== undefined ? l.unitCost : invItem.purchase_price);
+        const lineSubPaise = Math.round(unitCostPaise * qty);
+        const taxRate = Number(l.taxRatePercent ?? 5);
+        const lineTaxPaise = Math.round((lineSubPaise * taxRate) / 100);
+        subtotalPaise += lineSubPaise;
+        taxPaise += lineTaxPaise;
+        lines.push({ item: invItem, qty, unitCostPaise, taxRate, lineTotalPaise: lineSubPaise + lineTaxPaise });
+      }
+
+      const totalPaise = subtotalPaise + taxPaise;
+      const created = await tx.queryOne<any>(
+        `INSERT INTO purchase_orders
+         (organization_id, property_id, supplier_id, po_number, status, expected_date, subtotal_amount, tax_amount, total_amount, notes, created_by)
+         VALUES ($1,$2,$3,$4,'ordered',$5,$6,$7,$8,$9,$10) RETURNING *`,
+        [
+          user.organizationId,
+          propertyId,
+          body.supplierId,
+          generateCode('PO'),
+          body.expectedDate || null,
+          formatMoney(subtotalPaise),
+          formatMoney(taxPaise),
+          formatMoney(totalPaise),
+          body.notes || null,
+          user.userId,
+        ],
+      );
+
+      for (const l of lines) {
+        await tx.query(
+          `INSERT INTO purchase_order_items
+           (purchase_order_id, item_id, item_name, quantity_ordered, unit_cost, tax_rate_percent, line_total)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+          [created.id, l.item.id, l.item.name, l.qty, formatMoney(l.unitCostPaise), l.taxRate, formatMoney(l.lineTotalPaise)],
+        );
+      }
+      return created;
+    });
+
+    await this.audit.log({
+      organizationId: user.organizationId,
+      propertyId,
+      userId: user.userId,
+      action: 'po_created',
+      module: 'inventory',
+      recordId: po.id,
+      newValue: { poNumber: po.po_number, total: po.total_amount },
+    });
+    return { purchaseOrder: po };
+  }
+
+  @Post('purchase-orders/:id/receive')
+  @RequirePermissions('inventory:edit')
+  async receivePurchaseOrder(
+    @CurrentUser() user: AuthUserContext,
+    @Param('id') id: string,
+    @Body() body?: { notes?: string },
+  ) {
+    const result = await this.db.transaction(async (tx) => {
+      const po = await tx.queryOne<any>(
+        `SELECT po.*, s.name AS supplier_name, s.gstin AS supplier_gstin
+         FROM purchase_orders po JOIN suppliers s ON s.id = po.supplier_id
+         WHERE po.id = $1 AND po.organization_id = $2 FOR UPDATE`,
+        [id, user.organizationId],
+      );
+      if (!po) throw new NotFoundException('Purchase order not found');
+      assertSinglePropertyAccess(user, po.property_id);
+      if (po.status === 'received') throw new BadRequestException('Purchase order is already received');
+      if (po.status === 'cancelled') throw new BadRequestException('Cannot receive a cancelled purchase order');
+
+      const items = await tx.query<any>(`SELECT * FROM purchase_order_items WHERE purchase_order_id = $1`, [id]);
+      for (const line of items.rows) {
+        const inv = await tx.queryOne<any>(`SELECT * FROM inventory_items WHERE id = $1 FOR UPDATE`, [line.item_id]);
+        if (!inv) continue;
+        const qty = Number(line.quantity_ordered);
+        const newBal = Number((Number(inv.current_stock) + qty).toFixed(3));
+        await tx.query(
+          `UPDATE inventory_items SET current_stock = $1, purchase_price = $2, updated_at = NOW() WHERE id = $3`,
+          [newBal, line.unit_cost, inv.id],
+        );
+        await tx.query(
+          `UPDATE purchase_order_items SET quantity_received = $1 WHERE id = $2`,
+          [qty, line.id],
+        );
+        await tx.query(
+          `INSERT INTO inventory_transactions
+           (organization_id, property_id, item_id, location_id, transaction_type, quantity_delta, balance_after, unit_cost, reference_type, reference_id, notes, created_by)
+           VALUES ($1,$2,$3,$4,'purchase',$5,$6,$7,'purchase_order',$8,$9,$10)`,
+          [
+            user.organizationId,
+            po.property_id,
+            inv.id,
+            inv.location_id,
+            qty,
+            newBal,
+            line.unit_cost,
+            po.id,
+            `GRN for ${po.po_number} (${po.supplier_name})`,
+            user.userId,
+          ],
+        );
+      }
+
+      const updatedPo = await tx.queryOne<any>(
+        `UPDATE purchase_orders
+         SET status = 'received', received_by = $1, received_at = NOW(),
+             notes = COALESCE($2, notes), updated_at = NOW()
+         WHERE id = $3 RETURNING *`,
+        [user.userId, body?.notes || null, id],
+      );
+
+      // Automatically post an unpaid Vendor Bill (Accounts Payable) into Accounting
+      const expense = await tx.queryOne<any>(
+        `INSERT INTO expenses
+         (organization_id, property_id, supplier_id, purchase_order_id, expense_number, expense_date, category,
+          vendor_name, vendor_gstin, description, subtotal_amount, gst_amount, total_amount, payment_method, payment_status, created_by)
+         VALUES ($1,$2,$3,$4,$5,CURRENT_DATE,'food_cogs',$6,$7,$8,$9,$10,$11,'credit','unpaid',$12)
+         RETURNING *`,
+        [
+          user.organizationId,
+          po.property_id,
+          po.supplier_id,
+          po.id,
+          generateCode('BILL'),
+          po.supplier_name,
+          po.supplier_gstin || null,
+          `Store GRN Procurement — ${po.po_number}`,
+          po.subtotal_amount,
+          po.tax_amount,
+          po.total_amount,
+          user.userId,
+        ],
+      );
+
+      return { purchaseOrder: updatedPo, vendorBill: expense };
+    });
+
+    await this.audit.log({
+      organizationId: user.organizationId,
+      propertyId: result.purchaseOrder.property_id,
+      userId: user.userId,
+      action: 'po_received_grn',
+      module: 'inventory',
+      recordId: id,
+      newValue: { poNumber: result.purchaseOrder.po_number, vendorBill: result.vendorBill.expense_number },
+    });
+    return result;
+  }
+
+  // ============================================================================
+  // RECIPE / BOM MAPPING (POS DISH -> STORE INVENTORY INGREDIENTS)
+  // ============================================================================
+  @Get('recipes')
+  @RequirePermissions('inventory:view')
+  async listRecipes(@CurrentUser() user: AuthUserContext, @Query('propertyId') propertyId?: string) {
+    const pids = resolveScopedPropertyIds(user, propertyId);
+    const rows = await this.db.query(
+      `SELECT pr.*, p.name AS product_name, p.sku AS product_sku,
+              ii.name AS ingredient_name, ii.sku AS ingredient_sku, ii.current_stock, ii.unit AS inventory_unit
+       FROM product_recipes pr
+       JOIN products p ON p.id = pr.product_id
+       JOIN inventory_items ii ON ii.id = pr.inventory_item_id
+       WHERE pr.organization_id = $1 AND ii.property_id = ANY($2::uuid[])
+       ORDER BY p.name ASC, ii.name ASC`,
+      [user.organizationId, pids],
+    );
+    return { recipes: rows.rows };
+  }
+
+  @Post('recipes')
+  @RequirePermissions('inventory:create')
+  async upsertRecipe(
+    @CurrentUser() user: AuthUserContext,
+    @Body() body: { productId: string; inventoryItemId: string; quantityRequired: number; unit?: string },
+  ) {
+    if (!body.productId || !body.inventoryItemId || !body.quantityRequired || Number(body.quantityRequired) <= 0) {
+      throw new BadRequestException('productId, inventoryItemId, and positive quantityRequired are required');
+    }
+    const row = await this.db.queryOne(
+      `INSERT INTO product_recipes (organization_id, product_id, inventory_item_id, quantity_required, unit)
+       VALUES ($1,$2,$3,$4,$5)
+       ON CONFLICT (product_id, inventory_item_id) DO UPDATE SET
+         quantity_required = EXCLUDED.quantity_required,
+         unit = EXCLUDED.unit
+       RETURNING *`,
+      [user.organizationId, body.productId, body.inventoryItemId, Number(body.quantityRequired), body.unit || 'pcs'],
+    );
+    return { recipe: row };
+  }
+
+  @Delete('recipes/:id')
+  @RequirePermissions('inventory:edit')
+  async deleteRecipe(@CurrentUser() user: AuthUserContext, @Param('id') id: string) {
+    await this.db.query(`DELETE FROM product_recipes WHERE id = $1 AND organization_id = $2`, [id, user.organizationId]);
+    return { ok: true };
   }
 }

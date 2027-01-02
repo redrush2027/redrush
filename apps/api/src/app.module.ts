@@ -20,6 +20,7 @@ import { CrmController } from './modules/crm/crm.controller';
 import { HrmsController } from './modules/hrms/hrms.controller';
 import { DashboardController } from './modules/dashboard/dashboard.controller';
 import { ReportsController } from './modules/reports/reports.controller';
+import { AccountingController } from './modules/accounting/accounting.controller';
 import { PublicBookingController } from './modules/booking/public-booking.controller';
 import { IntegrationsController } from './modules/integrations/integrations.controller';
 import { SuperMasterController } from './modules/integrations/super-master.controller';
@@ -41,6 +42,7 @@ import { SuperMasterController } from './modules/integrations/super-master.contr
     HrmsController,
     DashboardController,
     ReportsController,
+    AccountingController,
     PublicBookingController,
     IntegrationsController,
     SuperMasterController,

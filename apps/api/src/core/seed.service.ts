@@ -150,7 +150,13 @@ export class SeedService implements OnModuleInit {
     await grantRolePerms('restaurant_manager', [
       'dashboard:view', 'pos:view', 'pos:create', 'pos:edit', 'pos:refund', 'kot:view', 'kot:edit', 'inventory:view', 'reports:view',
     ]);
-    await grantRolePerms('cashier', ['pos:view', 'pos:create', 'kot:view']);
+    await grantRolePerms('cashier', [
+      'dashboard:view', 'dashboard:financial_visibility',
+      'pms:view', 'pms:edit',
+      'pos:view', 'pos:create', 'pos:edit', 'pos:refund',
+      'kot:view',
+      'reports:view', 'reports:export', 'reports:financial_visibility',
+    ]);
     await grantRolePerms('kitchen_staff', ['kot:view', 'kot:edit']);
     await grantRolePerms('inventory_manager', [
       'dashboard:view', 'inventory:view', 'inventory:create', 'inventory:edit', 'inventory:approve', 'reports:view',
@@ -669,15 +675,51 @@ export class SeedService implements OnModuleInit {
       );
     }
 
+    // Ensure account-wide cashier role has complete resort cash-flow & accounting visibility
+    let cashierRole = await this.db.queryOne<{ id: string }>(
+      `SELECT id FROM roles WHERE organization_id = $1 AND slug = 'cashier'`,
+      [orgId],
+    );
+    if (!cashierRole) {
+      cashierRole = await this.db.queryOne<{ id: string }>(
+        `INSERT INTO roles (organization_id, name, slug, is_system)
+         VALUES ($1, 'Cashier (Resort Cash Flow)', 'cashier', TRUE) RETURNING id`,
+        [orgId],
+      );
+    }
+    const cashierPerms = await this.db.query<{ id: string }>(
+      `SELECT id FROM permissions WHERE code IN (
+        'dashboard:view', 'dashboard:financial_visibility',
+        'pms:view', 'pms:edit',
+        'pos:view', 'pos:create', 'pos:edit', 'pos:refund',
+        'kot:view',
+        'reports:view', 'reports:export', 'reports:financial_visibility'
+      )`,
+    );
+    for (const p of cashierPerms.rows) {
+      await this.db.query(
+        `INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [cashierRole!.id, p.id],
+      );
+    }
+
     const staffSeeds = [
-      { email: 'housekeeping@redrushadventureresort.com', pass: 'Housekeeping@2026!', name: 'Lakshmi Devi (Housekeeping)', roleSlug: 'housekeeping_staff' },
-      { email: 'cashier@redrushadventureresort.com', pass: 'Cashier@2026!', name: 'Ravi Kumar (Restaurant POS)', roleSlug: 'cashier' },
-      { email: 'kitchen@redrushadventureresort.com', pass: 'Kitchen@2026!', name: 'Chef Arjun Rao (Kitchen KDS)', roleSlug: 'kitchen_staff' },
+      { email: 'housekeeping@redrushadventureresort.com', pass: 'Housekeeping@2026!', name: 'Lakshmi Devi (Housekeeping)', roleSlug: 'housekeeping_staff', allProps: false },
+      { email: 'cashier@redrushadventureresort.com', pass: 'Cashier@2026!', name: 'Ravi Kumar (Chief Cashier)', roleSlug: 'cashier', allProps: true },
+      { email: 'kitchen@redrushadventureresort.com', pass: 'Kitchen@2026!', name: 'Chef Arjun Rao (Kitchen KDS)', roleSlug: 'kitchen_staff', allProps: false },
     ];
 
     for (const s of staffSeeds) {
-      const exists = await this.db.queryOne(`SELECT id FROM users WHERE email = $1`, [s.email]);
-      if (exists) continue;
+      const exists = await this.db.queryOne<{ id: string }>(`SELECT id FROM users WHERE email = $1`, [s.email]);
+      if (exists) {
+        if (s.allProps) {
+          await this.db.query(
+            `UPDATE user_property_access SET access_all_properties = TRUE WHERE user_id = $1`,
+            [exists.id],
+          );
+        }
+        continue;
+      }
       const role = await this.db.queryOne<{ id: string }>(
         `SELECT id FROM roles WHERE organization_id = $1 AND slug = $2`,
         [orgId, s.roleSlug],
@@ -693,8 +735,8 @@ export class SeedService implements OnModuleInit {
       );
       await this.db.query(`INSERT INTO user_roles (user_id, role_id) VALUES ($1,$2)`, [u!.id, role.id]);
       await this.db.query(
-        `INSERT INTO user_property_access (user_id, property_id, access_all_properties) VALUES ($1,$2,FALSE)`,
-        [u!.id, resort.id],
+        `INSERT INTO user_property_access (user_id, property_id, access_all_properties) VALUES ($1,$2,$3)`,
+        [u!.id, resort.id, s.allProps],
       );
     }
   }

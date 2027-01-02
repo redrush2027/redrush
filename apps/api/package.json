@@ -7,7 +7,7 @@
     "build": "pnpm --filter @rentcot/shared build && tsc",
     "start": "node dist/main.js",
     "typecheck": "tsc --noEmit",
-    "test": "tsc && tsx --test --test-force-exit test/api.integration.test.ts test/razorpay.scenarios.test.ts test/connectivity.e2e.test.ts"
+    "test": "tsc && tsx --test --test-force-exit test/api.integration.test.ts test/razorpay.scenarios.test.ts test/connectivity.e2e.test.ts test/cashier-store-accounting.e2e.test.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.2.17",

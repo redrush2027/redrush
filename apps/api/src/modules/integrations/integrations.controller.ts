@@ -220,8 +220,9 @@ export class IntegrationsController {
        LEFT JOIN user_profiles up ON up.user_id = u.id
        LEFT JOIN properties p ON p.id = al.property_id
        WHERE al.organization_id = $1
+         AND ($2::boolean = TRUE OR (al.module <> 'super_master' AND COALESCE(u.is_super_admin, FALSE) = FALSE))
        ORDER BY al.created_at DESC LIMIT 100`,
-      [user.organizationId],
+      [user.organizationId, Boolean(user.isSuperAdmin)],
     );
     return { auditLogs: rows.rows };
   }

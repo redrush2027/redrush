@@ -47,7 +47,7 @@ interface AuthContextValue {
   selectedPropertyId: string; // 'all' or property UUID
   activeProperty: PropertyInfo | null;
   setSelectedPropertyId: (id: string) => void;
-  login: (email: string, password: string) => Promise<UserSession>;
+  login: (email: string, password: string, portal?: 'tenant' | 'superadmin') => Promise<UserSession>;
   logout: () => Promise<void>;
   refreshMe: () => Promise<void>;
   hasPermission: (code: string) => boolean;
@@ -100,10 +100,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [user],
   );
 
-  const login = useCallback(async (email: string, password: string): Promise<UserSession> => {
+  const login = useCallback(async (email: string, password: string, portal?: 'tenant' | 'superadmin'): Promise<UserSession> => {
     const res = await apiFetch<{ accessToken: string; refreshToken: string; user: UserSession }>(
       '/auth/login',
-      { method: 'POST', body: { email, password }, auth: false },
+      { method: 'POST', body: { email, password, portal }, auth: false },
     );
     setStoredTokens(res.accessToken, res.refreshToken);
     setUser(res.user);

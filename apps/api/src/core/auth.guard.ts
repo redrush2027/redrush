@@ -62,10 +62,17 @@ export class JwtAuthGuard implements CanActivate {
       is_super_admin: boolean;
       status: string;
       full_name: string;
+      billing_status: string;
+      billing_due_amount: string;
+      billing_lock_message: string | null;
     }>(
       `SELECT u.id, u.email, u.organization_id, u.is_super_admin, u.status,
-              COALESCE(up.full_name, u.email) AS full_name
+              COALESCE(up.full_name, u.email) AS full_name,
+              COALESCE(o.billing_status, 'active') AS billing_status,
+              COALESCE(o.billing_due_amount, 0) AS billing_due_amount,
+              o.billing_lock_message
        FROM users u
+       JOIN organizations o ON o.id = u.organization_id
        LEFT JOIN user_profiles up ON up.user_id = u.id
        WHERE u.id = $1`,
       [payload.sub],
@@ -73,6 +80,14 @@ export class JwtAuthGuard implements CanActivate {
 
     if (!userRow || userRow.status !== 'active') {
       throw new UnauthorizedException('User account inactive or not found');
+    }
+
+    if (!userRow.is_super_admin && ['suspended', 'payment_due'].includes(userRow.billing_status)) {
+      const dueStr = Number(userRow.billing_due_amount || 0) > 0 ? ` (Due: INR ${userRow.billing_due_amount})` : '';
+      throw new ForbiddenException(
+        userRow.billing_lock_message ||
+          `Account access paused due to pending subscription payment${dueStr}. Please contact platform Super Admin to release access.`,
+      );
     }
 
     const rolesRes = await this.db.query<{ slug: string }>(
@@ -97,10 +112,12 @@ export class JwtAuthGuard implements CanActivate {
       [userRow.id],
     );
 
+    const hasExplicitAccessRows = accessRes.rows.length > 0;
     const accessAll =
       userRow.is_super_admin ||
-      roles.includes('org_owner') ||
-      accessRes.rows.some((a) => a.access_all_properties);
+      (hasExplicitAccessRows
+        ? accessRes.rows.some((a) => a.access_all_properties)
+        : roles.includes('org_owner'));
 
     let allowedPropertyIds: string[] = [];
     if (accessAll) {

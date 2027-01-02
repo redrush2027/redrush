@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Patch, Param, Body, UseGuards, BadRequestException } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Param, Body, UseGuards, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
 import { DatabaseService } from '../../core/database.service';
 import { AuditService } from '../../core/audit.service';
@@ -56,6 +56,9 @@ export class PropertiesController {
       themeConfig?: Record<string, unknown>;
     },
   ) {
+    if (!user.isSuperAdmin) {
+      throw new ForbiddenException('Only Platform Super Admin can create new properties');
+    }
     if (!body.name || !body.code) {
       throw new BadRequestException('Property name and code are required');
     }
@@ -128,7 +131,7 @@ export class PropertiesController {
         body.gstin ?? null,
         body.checkinTime ?? null,
         body.checkoutTime ?? null,
-        body.status ?? null,
+        user.isSuperAdmin ? (body.status ?? null) : null,
         body.themeConfig ? JSON.stringify(body.themeConfig) : null,
         id,
         user.organizationId,

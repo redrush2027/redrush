@@ -34,10 +34,13 @@ import {
   Compass,
   LayoutGrid,
   Globe2,
+  Landmark,
+  Banknote,
 } from 'lucide-react';
 
 const NAV_ITEMS = [
   { label: 'Overview', href: '/', icon: LayoutDashboard, perms: ['dashboard:view'], featureKey: 'dashboard' },
+  { label: 'Cashier Desk', href: '/cashier', icon: Banknote, perms: ['pos:view', 'dashboard:financial_visibility'], featureKey: 'cashier' },
   { label: 'Visual Status Board', href: '/board', icon: LayoutGrid, perms: ['pms:view', 'housekeeping:view'], featureKey: 'visual_board' },
   { label: 'Reservations', href: '/reservations', icon: CalendarCheck, perms: ['pms:view'], featureKey: 'reservations' },
   { label: 'Booking Calendar', href: '/calendar', icon: CalendarDays, perms: ['pms:view'], featureKey: 'calendar' },
@@ -48,7 +51,8 @@ const NAV_ITEMS = [
   { label: 'Yield, OTA & Ops', href: '/operations', icon: Globe2, perms: ['pms:view'], featureKey: 'operations' },
   { label: 'POS & Billing', href: '/pos', icon: ShoppingBag, perms: ['pos:view'], featureKey: 'pos' },
   { label: 'Kitchen Display', href: '/kitchen', icon: ChefHat, perms: ['kot:view'], featureKey: 'kitchen' },
-  { label: 'Inventory & QR', href: '/inventory', icon: Package, perms: ['inventory:view'], featureKey: 'inventory' },
+  { label: 'Inventory & Store', href: '/inventory', icon: Package, perms: ['inventory:view'], featureKey: 'inventory' },
+  { label: 'Accounting & Cash Flow', href: '/accounting', icon: Landmark, perms: ['reports:view', 'dashboard:financial_visibility'], featureKey: 'reports' },
   { label: 'Guests & CRM', href: '/crm', icon: Users, perms: ['crm:view'], featureKey: 'crm' },
   { label: 'Employees & HR', href: '/hr', icon: UserCheck, perms: ['hrms:view'], featureKey: 'hr' },
   { label: 'Reports & Analytics', href: '/reports', icon: BarChart3, perms: ['reports:view'], featureKey: 'reports' },
@@ -262,14 +266,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             />
 
             {/* Property Switcher */}
-            <div className="flex items-center gap-2 bg-white/10 lg:bg-slate-50 border border-white/15 lg:border-slate-200 rounded-xl px-2.5 lg:px-3 py-1 lg:py-1.5 min-w-0 max-w-[220px] sm:max-w-[320px] xl:max-w-none">
+            <div className="flex items-center gap-2 bg-white/10 lg:bg-slate-50 border border-white/15 lg:border-slate-200 rounded-xl px-2.5 lg:px-3 py-1 lg:py-1.5 min-w-0 max-w-[220px] sm:max-w-[340px] lg:max-w-none">
               <Building2 className="w-4 h-4 text-cyan-300 lg:text-[#050A32] shrink-0 hidden sm:block" />
               <div className="flex flex-col min-w-0">
                 <select
                   aria-label="Active Property Selector"
                   value={selectedPropertyId}
                   onChange={(e) => setSelectedPropertyId(e.target.value)}
-                  className="bg-transparent text-xs sm:text-sm font-semibold text-white lg:text-slate-900 focus:outline-none cursor-pointer truncate pr-1"
+                  className="bg-transparent text-xs sm:text-sm font-semibold text-white lg:text-slate-900 focus:outline-none cursor-pointer w-auto lg:min-w-[260px] pr-2"
                 >
                   {user.accessAllProperties && (
                     <option value="all" className="text-slate-900">All Properties — {user.organization.name}</option>
@@ -280,7 +284,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     </option>
                   ))}
                 </select>
-                <span className="text-[10px] text-slate-300 lg:text-slate-500 truncate max-w-[240px] hidden xl:block">
+                <span className="text-[10px] text-slate-300 lg:text-slate-500 truncate hidden xl:block">
                   {activeProperty
                     ? `${activeProperty.city || 'Vikarabad'}, ${activeProperty.state || 'Telangana'}`
                     : 'Consolidated Multi-Property View · Vikarabad, TS'}
@@ -402,7 +406,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </header>
 
         {/* Page Workspace — generous bottom clearance across mobile, tablet, and desktop so content NEVER overlaps bottom menu bar */}
-        <main className="flex-1 min-w-0 p-3.5 sm:p-5 lg:p-6 pb-[calc(6rem+env(safe-area-inset-bottom))] lg:pb-24 max-w-[1600px] w-full mx-auto">
+        <main className="flex-1 min-w-0 p-3.5 sm:p-5 lg:p-6 pb-[calc(7rem+env(safe-area-inset-bottom))] lg:pb-28 max-w-[1600px] w-full mx-auto">
           {children}
         </main>
       </div>
@@ -441,17 +445,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
-      {/* Persistent Bottom Quick-Switch Menu Bar across Mobile, Tablet, and Desktop (docked beside sidebar on lg+) */}
+      {/* Persistent Bottom Quick-Switch Menu Bar on Mobile/Tablet */}
       <nav
         aria-label="Quick Module Bottom Menu Bar"
-        className={`fixed bottom-0 right-0 left-0 ${
-          collapsed ? 'lg:left-[76px]' : 'lg:left-[260px]'
-        } bg-white/95 backdrop-blur-md border-t border-slate-200 flex justify-around items-center h-16 lg:h-14 px-1 sm:px-3 pb-[env(safe-area-inset-bottom)] z-40 no-print shadow-[0_-6px_20px_rgba(5,10,50,0.08)] transition-all duration-200`}
+        className="lg:hidden fixed bottom-0 right-0 left-0 bg-white/95 backdrop-blur-md border-t border-slate-200 flex justify-around items-center h-16 px-1 sm:px-3 pb-[env(safe-area-inset-bottom)] z-40 no-print shadow-[0_-6px_20px_rgba(5,10,50,0.08)] transition-all duration-200"
       >
         {(() => {
-          const priorityOrder = ['/', '/board', '/reservations', '/front-desk', '/tents', '/rooms', '/pos', '/kitchen', '/inventory', '/crm', '/hr', '/reports', '/settings'];
+          const priorityOrder = ['/', '/cashier', '/board', '/reservations', '/front-desk', '/tents', '/rooms', '/pos', '/kitchen', '/inventory', '/accounting', '/crm', '/hr', '/reports', '/settings'];
           const shortLabels: Record<string, string> = {
             '/': 'Overview',
+            '/cashier': 'Cashier',
             '/board': 'Board',
             '/reservations': 'Bookings',
             '/front-desk': 'Front Desk',
@@ -460,6 +463,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             '/pos': 'POS',
             '/kitchen': 'Kitchen',
             '/inventory': 'Inventory',
+            '/accounting': 'Accounts',
             '/crm': 'CRM',
             '/hr': 'HR',
             '/reports': 'Reports',

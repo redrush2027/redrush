@@ -36,6 +36,75 @@ export default function PosPage() {
   const [refundReason, setRefundReason] = useState('');
   const [refundAmt, setRefundAmt] = useState(0);
   const [errorMsg, setErrorMsg] = useState('');
+  const [shiftModal, setShiftModal] = useState<'open' | 'movement' | 'close' | null>(null);
+  const [openingFloat, setOpeningFloat] = useState(2000);
+  const [movType, setMovType] = useState<'cash_in' | 'cash_out' | 'petty_cash' | 'safe_drop'>('petty_cash');
+  const [movAmt, setMovAmt] = useState(0);
+  const [movReason, setMovReason] = useState('');
+  const [actualCashCount, setActualCashCount] = useState(0);
+  const [closingNotes, setClosingNotes] = useState('');
+  const [shiftBanner, setShiftBanner] = useState('');
+
+  const defaultPropId =
+    selectedPropertyId !== 'all' ? selectedPropertyId : user?.properties[0]?.id || '';
+
+  const { data: shiftsData } = useQuery({
+    queryKey: ['pos-shifts', selectedPropertyId],
+    queryFn: () => apiFetch(`/pos/shifts?propertyId=${selectedPropertyId}`),
+    enabled: Boolean(user),
+  });
+
+  const activeShift = shiftsData?.activeShift || null;
+
+  const openShiftMut = useMutation({
+    mutationFn: () =>
+      apiFetch('/pos/shifts/open', {
+        method: 'POST',
+        body: { propertyId: defaultPropId, openingFloat: Number(openingFloat || 0) },
+      }),
+    onSuccess: (res: any) => {
+      qc.invalidateQueries({ queryKey: ['pos-shifts'] });
+      setShiftModal(null);
+      setErrorMsg('');
+      setShiftBanner(`Cashier shift ${res.shift.shift_code} opened with float ${formatINR(res.shift.opening_float)}.`);
+    },
+    onError: (e: any) => setErrorMsg(e.message || 'Could not open shift'),
+  });
+
+  const drawerMovMut = useMutation({
+    mutationFn: () =>
+      apiFetch(`/pos/shifts/${activeShift.id}/movement`, {
+        method: 'POST',
+        body: { movementType: movType, amount: Number(movAmt), reason: movReason },
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['pos-shifts'] });
+      setShiftModal(null);
+      setMovAmt(0);
+      setMovReason('');
+      setErrorMsg('');
+      setShiftBanner('Cash drawer movement recorded.');
+    },
+    onError: (e: any) => setErrorMsg(e.message || 'Failed to record movement'),
+  });
+
+  const closeShiftMut = useMutation({
+    mutationFn: () =>
+      apiFetch(`/pos/shifts/${activeShift.id}/close`, {
+        method: 'POST',
+        body: { actualCash: Number(actualCashCount), closingNotes },
+      }),
+    onSuccess: (res: any) => {
+      qc.invalidateQueries({ queryKey: ['pos-shifts'] });
+      setShiftModal(null);
+      setClosingNotes('');
+      setErrorMsg('');
+      setShiftBanner(
+        `Shift ${res.shift.shift_code} closed · Expected ${formatINR(res.shift.expected_cash)} · Actual ${formatINR(res.shift.actual_cash)} · Variance ${formatINR(res.shift.variance)}.`,
+      );
+    },
+    onError: (e: any) => setErrorMsg(e.message || 'Failed to close shift'),
+  });
 
   const { data: invoiceDetail } = useQuery({
     queryKey: ['pos-invoice-detail', viewInvoiceId],
@@ -270,6 +339,76 @@ export default function PosPage() {
             ))}
           </select>
         </div>
+
+        {/* Cashier Shift & Cash Drawer Status Bar */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-3">
+          {activeShift ? (
+            <>
+              <div className="flex flex-wrap items-center gap-4 text-xs">
+                <div>
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-bold uppercase text-[10px]">
+                    Shift Open · {activeShift.shift_code}
+                  </span>
+                  <div className="text-slate-500 mt-0.5">Cashier: <strong className="text-slate-800">{activeShift.cashier_name}</strong></div>
+                </div>
+                <div className="font-mono">
+                  <div className="text-[10px] uppercase text-slate-400">Float</div>
+                  <div className="font-bold text-slate-800">{formatINR(activeShift.opening_float)}</div>
+                </div>
+                <div className="font-mono">
+                  <div className="text-[10px] uppercase text-slate-400">Cash Sales</div>
+                  <div className="font-bold text-emerald-700">{formatINR(activeShift.live?.cashSales)}</div>
+                </div>
+                <div className="font-mono">
+                  <div className="text-[10px] uppercase text-slate-400">UPI / Card</div>
+                  <div className="font-bold text-[#050A32]">
+                    {formatINR(Number(activeShift.live?.upiSales || 0) + Number(activeShift.live?.cardSales || 0))}
+                  </div>
+                </div>
+                <div className="font-mono">
+                  <div className="text-[10px] uppercase text-slate-400">Expected Drawer</div>
+                  <div className="font-bold text-[#F00018]">{formatINR(activeShift.live?.expectedCash)}</div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setShiftModal('movement')}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700"
+                >
+                  Cash In / Petty Cash
+                </button>
+                <button
+                  onClick={() => {
+                    setActualCashCount(Number(activeShift.live?.expectedCash || 0));
+                    setShiftModal('close');
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-[#050A32] text-white text-xs font-bold"
+                >
+                  Close Shift &amp; Reconcile
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="text-xs text-slate-600">
+                <strong>No Active Cashier Shift Open.</strong> Open your cash drawer shift to track float, cash drops, and end-of-shift variance.
+              </div>
+              <button
+                onClick={() => setShiftModal('open')}
+                className="px-4 py-2 rounded-xl bg-[#050A32] text-white text-xs font-bold"
+              >
+                Open Cashier Shift
+              </button>
+            </>
+          )}
+        </div>
+
+        {shiftBanner && (
+          <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-semibold text-indigo-900 flex items-center justify-between">
+            <span>{shiftBanner}</span>
+            <button onClick={() => setShiftBanner('')}><X className="w-3.5 h-3.5" /></button>
+          </div>
+        )}
 
         {lastOrderResult && (
           <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 flex flex-wrap items-center justify-between gap-3 text-sm text-emerald-900">
@@ -531,7 +670,7 @@ export default function PosPage() {
             {/* Cart Items */}
             <div className="max-h-60 overflow-y-auto divide-y divide-slate-100">
               {cart.length === 0 ? (
-                <p className="text-xs text-slate-400 text-center py-8">Tap items on the left to add to bill.</p>
+                <p className="text-xs text-slate-400 text-center py-8">Tap menu items to add to bill.</p>
               ) : (
                 cart.map((c) => (
                   <div key={c.product.id} className="py-2.5 flex items-center justify-between gap-2">
@@ -680,6 +819,75 @@ export default function PosPage() {
           </div>
         </div>
       </div>
+
+      {/* Cashier Shift Modals (Open / Cash Drawer Movement / Close & Reconcile) */}
+      {shiftModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b pb-3">
+              <h3 className="font-bold text-slate-900">
+                {shiftModal === 'open'
+                  ? 'Open Cashier Shift'
+                  : shiftModal === 'movement'
+                    ? 'Record Cash Drawer Movement'
+                    : `Close Shift & Reconcile (${activeShift?.shift_code})`}
+              </h3>
+              <button onClick={() => setShiftModal(null)}><X className="w-4 h-4 text-slate-400" /></button>
+            </div>
+            {shiftModal === 'open' && (
+              <div className="space-y-3">
+                <label className="block text-xs font-semibold text-slate-600">Opening Cash Drawer Float (INR)</label>
+                <input type="number" min="0" value={openingFloat} onChange={(e) => setOpeningFloat(Number(e.target.value))} className="w-full px-3 py-2 rounded-lg border font-mono text-sm" />
+                <div className="flex justify-end gap-2">
+                  <button onClick={() => setShiftModal(null)} className="px-4 py-2 rounded-lg border text-xs">Cancel</button>
+                  <button onClick={() => openShiftMut.mutate()} disabled={openShiftMut.isPending} className="px-4 py-2 rounded-lg bg-[#050A32] text-white text-xs font-bold">
+                    Open Shift
+                  </button>
+                </div>
+              </div>
+            )}
+            {shiftModal === 'movement' && (
+              <div className="space-y-3">
+                <select value={movType} onChange={(e) => setMovType(e.target.value as any)} className="w-full px-3 py-2 rounded-lg border text-xs font-semibold">
+                  <option value="petty_cash">Petty Cash Payout (Out)</option>
+                  <option value="safe_drop">Safe Drop / Bank Deposit (Out)</option>
+                  <option value="cash_out">Other Cash Out</option>
+                  <option value="cash_in">Cash In / Float Top-up</option>
+                </select>
+                <input type="number" min="1" placeholder="Amount (INR)" value={movAmt || ''} onChange={(e) => setMovAmt(Number(e.target.value))} className="w-full px-3 py-2 rounded-lg border font-mono text-sm" />
+                <input placeholder="Reason / Voucher Note *" value={movReason} onChange={(e) => setMovReason(e.target.value)} className="w-full px-3 py-2 rounded-lg border text-sm" />
+                <div className="flex justify-end gap-2">
+                  <button onClick={() => setShiftModal(null)} className="px-4 py-2 rounded-lg border text-xs">Cancel</button>
+                  <button onClick={() => drawerMovMut.mutate()} disabled={!movAmt || !movReason.trim() || drawerMovMut.isPending} className="px-4 py-2 rounded-lg bg-[#F00018] text-white text-xs font-bold disabled:opacity-40">
+                    Record Movement
+                  </button>
+                </div>
+              </div>
+            )}
+            {shiftModal === 'close' && activeShift && (
+              <div className="space-y-3 text-xs">
+                <div className="p-3 rounded-xl bg-slate-50 border space-y-1 font-mono">
+                  <div className="flex justify-between"><span>Opening Float:</span><span>{formatINR(activeShift.opening_float)}</span></div>
+                  <div className="flex justify-between"><span>Cash Sales:</span><span>{formatINR(activeShift.live?.cashSales)}</span></div>
+                  <div className="flex justify-between"><span>Cash In / Out:</span><span>+{formatINR(activeShift.live?.cashIn)} / -{formatINR(activeShift.live?.cashOut)}</span></div>
+                  <div className="flex justify-between font-bold text-[#050A32] border-t pt-1"><span>Expected Drawer Cash:</span><span>{formatINR(activeShift.live?.expectedCash)}</span></div>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Actual Physical Cash Count (INR)</label>
+                  <input type="number" min="0" value={actualCashCount} onChange={(e) => setActualCashCount(Number(e.target.value))} className="w-full px-3 py-2 rounded-lg border font-mono text-sm" />
+                </div>
+                <input placeholder="Closing Handover Notes (optional)" value={closingNotes} onChange={(e) => setClosingNotes(e.target.value)} className="w-full px-3 py-2 rounded-lg border text-sm" />
+                <div className="flex justify-end gap-2">
+                  <button onClick={() => setShiftModal(null)} className="px-4 py-2 rounded-lg border text-xs">Cancel</button>
+                  <button onClick={() => closeShiftMut.mutate()} disabled={closeShiftMut.isPending} className="px-4 py-2 rounded-lg bg-[#F00018] text-white text-xs font-bold">
+                    Close Shift &amp; Lock Variance
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Settle Open Restaurant Table Tab Modal */}
       {settleTableOrder && (

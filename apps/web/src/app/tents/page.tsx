@@ -477,7 +477,7 @@ export default function TentsAndGlampingPage() {
                     <div>
                       <div className="flex items-center justify-between gap-2">
                         <div className="font-bold text-slate-900 text-sm">{p.name}</div>
-                        <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-mono text-[10px] font-bold">
+                        <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-mono text-[10px] font-bold whitespace-nowrap shrink-0">
                           {p.code} · {p.commission_percent}%
                         </span>
                       </div>

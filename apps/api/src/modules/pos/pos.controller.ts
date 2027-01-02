@@ -298,7 +298,7 @@ export class PosController {
           kotByStation.get(station)!.push({ name: ri.product.name, quantity: ri.quantity, notes: ri.notes });
         }
 
-        // Atomic inventory consumption if linked to inventory item
+        // Atomic inventory consumption if linked directly to an inventory item
         if (ri.product.inventory_item_id) {
           const inv = await tx.queryOne<any>(
             `SELECT * FROM inventory_items WHERE id = $1 FOR UPDATE`,
@@ -324,6 +324,45 @@ export class PosController {
                 inv.purchase_price,
                 orderRow.id,
                 `POS Sale ${orderNumber}`,
+                user.userId,
+              ],
+            );
+          }
+        }
+
+        // Atomic Recipe / BOM ingredient consumption from Store Inventory
+        const recipeRows = await tx.query<any>(
+          `SELECT inventory_item_id, quantity_required FROM product_recipes
+           WHERE organization_id = $1 AND product_id = $2`,
+          [user.organizationId, ri.product.id],
+        );
+        for (const rec of recipeRows.rows) {
+          const deductQty = Number(rec.quantity_required) * ri.quantity;
+          if (deductQty <= 0) continue;
+          const inv = await tx.queryOne<any>(
+            `SELECT * FROM inventory_items WHERE id = $1 FOR UPDATE`,
+            [rec.inventory_item_id],
+          );
+          if (inv) {
+            const newStock = Math.max(0, Number((Number(inv.current_stock) - deductQty).toFixed(3)));
+            await tx.query(`UPDATE inventory_items SET current_stock = $1, updated_at = NOW() WHERE id = $2`, [
+              newStock,
+              inv.id,
+            ]);
+            await tx.query(
+              `INSERT INTO inventory_transactions
+               (organization_id, property_id, item_id, location_id, transaction_type, quantity_delta, balance_after, unit_cost, reference_type, reference_id, notes, created_by)
+               VALUES ($1,$2,$3,$4,'consumption',$5,$6,$7,'pos_recipe',$8,$9,$10)`,
+              [
+                user.organizationId,
+                inv.property_id,
+                inv.id,
+                inv.location_id,
+                -deductQty,
+                newStock,
+                inv.purchase_price,
+                orderRow.id,
+                `Recipe BOM: ${ri.quantity}x ${ri.product.name} (${orderNumber})`,
                 user.userId,
               ],
             );
@@ -1088,5 +1127,244 @@ export class PosController {
       newValue: { amount: result.amount, reason: body.reason },
     });
     return { refund: result };
+  }
+
+  // ============================================================================
+  // CASHIER SHIFTS & CASH DRAWER MANAGEMENT
+  // ============================================================================
+  private async computeShiftLiveTotals(shift: any) {
+    const endBound = shift.closed_at || new Date().toISOString();
+    const [payRows, movRows] = await Promise.all([
+      this.db.query<{ payment_method: string; total: string }>(
+        `SELECT payment_method, COALESCE(SUM(amount), 0) AS total
+         FROM payments
+         WHERE organization_id = $1 AND property_id = $2 AND status = 'paid'
+           AND paid_at >= $3::timestamptz AND paid_at <= $4::timestamptz
+           AND recorded_by = $5
+         GROUP BY payment_method`,
+        [shift.organization_id, shift.property_id, shift.opened_at, endBound, shift.cashier_id],
+      ),
+      this.db.query<any>(
+        `SELECT * FROM cash_drawer_movements WHERE shift_id = $1 ORDER BY created_at DESC`,
+        [shift.id],
+      ),
+    ]);
+
+    const byMethod = new Map(payRows.rows.map((r) => [r.payment_method, toPaise(r.total)]));
+    const cashSalesPaise = byMethod.get('cash') || 0;
+    const upiSalesPaise = byMethod.get('upi') || 0;
+    const cardSalesPaise = byMethod.get('card') || 0;
+    const bankSalesPaise = byMethod.get('bank_transfer') || 0;
+
+    let cashInPaise = 0;
+    let cashOutPaise = 0;
+    for (const m of movRows.rows) {
+      if (m.movement_type === 'cash_in') cashInPaise += toPaise(m.amount);
+      else cashOutPaise += toPaise(m.amount);
+    }
+
+    const expectedCashPaise = Math.max(0, toPaise(shift.opening_float) + cashSalesPaise + cashInPaise - cashOutPaise);
+
+    return {
+      cashSalesPaise,
+      upiSalesPaise,
+      cardSalesPaise,
+      bankSalesPaise,
+      cashInPaise,
+      cashOutPaise,
+      expectedCashPaise,
+      movements: movRows.rows,
+    };
+  }
+
+  @Get('shifts')
+  @RequirePermissions('pos:view')
+  async listCashierShifts(@CurrentUser() user: AuthUserContext, @Query('propertyId') propertyId?: string) {
+    const pids = resolveScopedPropertyIds(user, propertyId);
+    const rows = await this.db.query<any>(
+      `SELECT cs.*, p.name AS property_name, o.name AS outlet_name,
+              COALESCE(up.full_name, u.email) AS cashier_name
+       FROM cashier_shifts cs
+       JOIN properties p ON p.id = cs.property_id
+       LEFT JOIN outlets o ON o.id = cs.outlet_id
+       JOIN users u ON u.id = cs.cashier_id
+       LEFT JOIN user_profiles up ON up.user_id = u.id
+       WHERE cs.organization_id = $1 AND cs.property_id = ANY($2::uuid[])
+       ORDER BY cs.opened_at DESC LIMIT 30`,
+      [user.organizationId, pids],
+    );
+
+    const openShift = rows.rows.find((s) => s.status === 'open' && s.cashier_id === user.userId)
+      || rows.rows.find((s) => s.status === 'open')
+      || null;
+
+    let activeShiftDetail: any = null;
+    if (openShift) {
+      const live = await this.computeShiftLiveTotals(openShift);
+      activeShiftDetail = {
+        ...openShift,
+        live: {
+          cashSales: formatMoney(live.cashSalesPaise),
+          upiSales: formatMoney(live.upiSalesPaise),
+          cardSales: formatMoney(live.cardSalesPaise),
+          bankSales: formatMoney(live.bankSalesPaise),
+          cashIn: formatMoney(live.cashInPaise),
+          cashOut: formatMoney(live.cashOutPaise),
+          expectedCash: formatMoney(live.expectedCashPaise),
+        },
+        movements: live.movements,
+      };
+    }
+
+    return { activeShift: activeShiftDetail, shifts: rows.rows };
+  }
+
+  @Post('shifts/open')
+  @RequirePermissions('pos:create')
+  async openCashierShift(
+    @CurrentUser() user: AuthUserContext,
+    @Body() body: { propertyId: string; outletId?: string; openingFloat?: number; openingNotes?: string },
+  ) {
+    const propertyId = assertSinglePropertyAccess(user, body.propertyId);
+    const existing = await this.db.queryOne(
+      `SELECT id, shift_code FROM cashier_shifts
+       WHERE organization_id = $1 AND property_id = $2 AND cashier_id = $3 AND status = 'open'`,
+      [user.organizationId, propertyId, user.userId],
+    );
+    if (existing) {
+      throw new BadRequestException(`You already have an open shift (${existing.shift_code}) at this property. Close it first.`);
+    }
+
+    const floatPaise = toPaise(body.openingFloat || 0);
+    const shift = await this.db.queryOne<any>(
+      `INSERT INTO cashier_shifts
+       (organization_id, property_id, outlet_id, cashier_id, shift_code, status, opening_float, expected_cash, opening_notes)
+       VALUES ($1,$2,$3,$4,$5,'open',$6,$6,$7) RETURNING *`,
+      [
+        user.organizationId,
+        propertyId,
+        body.outletId || null,
+        user.userId,
+        generateCode('SHF'),
+        formatMoney(floatPaise),
+        body.openingNotes || null,
+      ],
+    );
+
+    await this.audit.log({
+      organizationId: user.organizationId,
+      propertyId,
+      userId: user.userId,
+      action: 'shift_open',
+      module: 'pos',
+      recordId: shift.id,
+      newValue: { shiftCode: shift.shift_code, openingFloat: shift.opening_float },
+    });
+    return { shift };
+  }
+
+  @Post('shifts/:id/movement')
+  @RequirePermissions('pos:create')
+  async recordDrawerMovement(
+    @CurrentUser() user: AuthUserContext,
+    @Param('id') id: string,
+    @Body() body: { movementType: 'cash_in' | 'cash_out' | 'petty_cash' | 'safe_drop'; amount: number; reason: string },
+  ) {
+    const allowed = ['cash_in', 'cash_out', 'petty_cash', 'safe_drop'];
+    if (!allowed.includes(body.movementType) || !body.amount || Number(body.amount) <= 0 || !body.reason?.trim()) {
+      throw new BadRequestException('Valid movementType, positive amount, and reason are required');
+    }
+
+    const shift = await this.db.queryOne<any>(
+      `SELECT * FROM cashier_shifts WHERE id = $1 AND organization_id = $2`,
+      [id, user.organizationId],
+    );
+    if (!shift) throw new NotFoundException('Cashier shift not found');
+    assertSinglePropertyAccess(user, shift.property_id);
+    if (shift.status !== 'open') throw new BadRequestException('Cannot record drawer movement on a closed shift');
+
+    const amtPaise = toPaise(body.amount);
+    const movement = await this.db.queryOne(
+      `INSERT INTO cash_drawer_movements (organization_id, property_id, shift_id, movement_type, amount, reason, recorded_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [user.organizationId, shift.property_id, id, body.movementType, formatMoney(amtPaise), body.reason.trim(), user.userId],
+    );
+
+    const live = await this.computeShiftLiveTotals(shift);
+    await this.db.query(
+      `UPDATE cashier_shifts SET cash_in_total = $1, cash_out_total = $2, expected_cash = $3 WHERE id = $4`,
+      [formatMoney(live.cashInPaise), formatMoney(live.cashOutPaise), formatMoney(live.expectedCashPaise), id],
+    );
+    return { movement, expectedCash: formatMoney(live.expectedCashPaise) };
+  }
+
+  @Post('shifts/:id/close')
+  @RequirePermissions('pos:create')
+  async closeCashierShift(
+    @CurrentUser() user: AuthUserContext,
+    @Param('id') id: string,
+    @Body() body: { actualCash: number; closingNotes?: string },
+  ) {
+    if (body.actualCash === undefined || Number(body.actualCash) < 0) {
+      throw new BadRequestException('actualCash (physical cash drawer count) is required');
+    }
+
+    const shift = await this.db.queryOne<any>(
+      `SELECT * FROM cashier_shifts WHERE id = $1 AND organization_id = $2`,
+      [id, user.organizationId],
+    );
+    if (!shift) throw new NotFoundException('Cashier shift not found');
+    assertSinglePropertyAccess(user, shift.property_id);
+    if (shift.status !== 'open') throw new BadRequestException('Shift is already closed');
+
+    const live = await this.computeShiftLiveTotals(shift);
+    const actualPaise = toPaise(body.actualCash);
+    const variancePaise = actualPaise - live.expectedCashPaise;
+
+    const closed = await this.db.queryOne<any>(
+      `UPDATE cashier_shifts
+       SET status = 'closed',
+           cash_sales_total = $1,
+           upi_sales_total = $2,
+           card_sales_total = $3,
+           bank_sales_total = $4,
+           cash_in_total = $5,
+           cash_out_total = $6,
+           expected_cash = $7,
+           actual_cash = $8,
+           variance = $9,
+           closing_notes = $10,
+           closed_at = NOW()
+       WHERE id = $11 RETURNING *`,
+      [
+        formatMoney(live.cashSalesPaise),
+        formatMoney(live.upiSalesPaise),
+        formatMoney(live.cardSalesPaise),
+        formatMoney(live.bankSalesPaise),
+        formatMoney(live.cashInPaise),
+        formatMoney(live.cashOutPaise),
+        formatMoney(live.expectedCashPaise),
+        formatMoney(actualPaise),
+        formatMoney(variancePaise),
+        body.closingNotes || null,
+        id,
+      ],
+    );
+
+    await this.audit.log({
+      organizationId: user.organizationId,
+      propertyId: shift.property_id,
+      userId: user.userId,
+      action: 'shift_close',
+      module: 'pos',
+      recordId: id,
+      newValue: {
+        shiftCode: closed.shift_code,
+        expectedCash: closed.expected_cash,
+        actualCash: closed.actual_cash,
+        variance: closed.variance,
+      },
+    });
+    return { shift: closed };
   }
 }
