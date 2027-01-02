@@ -34,6 +34,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
   private readonly logger = new Logger(DatabaseService.name);
   private pool: Pool | null = null;
   private pglite: PGlite | null = null;
+  private isReady = false;
   private initPromise: Promise<void> | null = null;
   private initError: string | null = null;
 
@@ -53,14 +54,16 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
   }
 
   private async ensureInitialized(): Promise<void> {
-    if (this.pool || this.pglite) return;
+    if (this.isReady) return;
     if (!this.initPromise) {
       this.initPromise = (async () => {
         try {
           await this.connect();
           await this.runMigrations();
+          this.isReady = true;
           this.initError = null;
         } catch (err) {
+          this.isReady = false;
           this.initPromise = null;
           throw err;
         }
@@ -70,7 +73,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
   }
 
   private async requireReady(): Promise<void> {
-    if (this.pool || this.pglite) return;
+    if (this.isReady) return;
     try {
       await this.ensureInitialized();
     } catch (err: any) {
@@ -81,6 +84,8 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.isReady = false;
+    this.initPromise = null;
     if (this.pool) {
       await this.pool.end();
       this.pool = null;
@@ -149,6 +154,31 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
     }
   }
 
+  private async rawExec(sql: string): Promise<void> {
+    if (this.pool) {
+      await this.pool.query(sql);
+    } else if (this.pglite) {
+      await this.pglite.exec(sql);
+    } else {
+      throw new Error('Database not connected');
+    }
+  }
+
+  private async rawQuery<T = Record<string, any>>(
+    sql: string,
+    params: any[] = [],
+  ): Promise<{ rows: T[]; rowCount: number }> {
+    if (this.pool) {
+      const res = await this.pool.query(sql, params);
+      return { rows: res.rows as T[], rowCount: res.rowCount ?? res.rows.length };
+    }
+    if (this.pglite) {
+      const res = await this.pglite.query<T>(sql, params);
+      return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+    }
+    throw new Error('Database not connected');
+  }
+
   private async runMigrations(): Promise<void> {
     const migrationsDir = path.resolve(__dirname, '../../../../database/migrations');
     if (!fs.existsSync(migrationsDir)) {
@@ -156,7 +186,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
       return;
     }
 
-    await this.execRaw(`
+    await this.rawExec(`
       CREATE TABLE IF NOT EXISTS _schema_migrations (
         filename VARCHAR(255) PRIMARY KEY,
         applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -169,16 +199,16 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExec
       .sort();
 
     for (const file of files) {
-      const existing = await this.queryOne<{ filename: string }>(
+      const existing = await this.rawQuery<{ filename: string }>(
         'SELECT filename FROM _schema_migrations WHERE filename = $1',
         [file],
       );
-      if (existing) continue;
+      if (existing.rows[0]) continue;
 
       const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
       this.logger.log(`Applying PostgreSQL migration: ${file}`);
-      await this.execRaw(sql);
-      await this.query(
+      await this.rawExec(sql);
+      await this.rawQuery(
         'INSERT INTO _schema_migrations (filename) VALUES ($1) ON CONFLICT (filename) DO NOTHING',
         [file],
       );

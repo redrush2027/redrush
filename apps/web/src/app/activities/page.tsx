@@ -16,6 +16,7 @@ export default function ActivitiesPage() {
   const [guestMobile, setGuestMobile] = useState('');
   const [quantity, setQuantity] = useState(2);
   const [paymentMethod, setPaymentMethod] = useState('upi');
+  const [reservationId, setReservationId] = useState('');
   const [banner, setBanner] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -24,19 +25,43 @@ export default function ActivitiesPage() {
     queryFn: () => apiFetch(`/pms/activities/slots?propertyId=${selectedPropertyId}&date=${date}`),
   });
 
+  const { data: inHouseData } = useQuery({
+    queryKey: ['activities-inhouse', selectedPropertyId],
+    queryFn: () => apiFetch(`/pms/reservations?propertyId=${selectedPropertyId}&status=checked_in`),
+  });
+
+  const inHouseStays = inHouseData?.reservations || [];
+
   const bookMut = useMutation({
     mutationFn: () =>
       apiFetch('/pms/activities/bookings', {
         method: 'POST',
-        body: { slotId: bookSlot.id, bookingDate: date, guestName, guestMobile, quantity, paymentMethod },
+        body: {
+          slotId: bookSlot.id,
+          bookingDate: date,
+          guestName,
+          guestMobile,
+          quantity,
+          paymentMethod,
+          reservationId: reservationId || undefined,
+          postToRoomFolio: paymentMethod === 'room_charge',
+        },
       }),
     onSuccess: (res: any) => {
       qc.invalidateQueries({ queryKey: ['activity-slots'] });
       qc.invalidateQueries({ queryKey: ['dashboard-summary'] });
-      setBanner(`Booked ${res.booking.booking_reference} (${res.booking.quantity} spot(s)) — ${formatINR(res.booking.total_amount)}`);
+      qc.invalidateQueries({ queryKey: ['front-desk-res'] });
+      qc.invalidateQueries({ queryKey: ['guest-folio'] });
+      setBanner(
+        `Booked ${res.booking.booking_reference} (${res.booking.quantity} spot(s)) — ${formatINR(res.booking.total_amount)}${
+          res.folioPosted ? ' · Posted to Guest PMS Folio (Activities Bucket)' : ''
+        }`,
+      );
       setBookSlot(null);
       setGuestName('');
       setGuestMobile('');
+      setReservationId('');
+      setPaymentMethod('upi');
       setErrorMsg('');
     },
     onError: (e: any) => setErrorMsg(e.message || 'Booking failed'),
@@ -189,9 +214,36 @@ export default function ActivitiesPage() {
                     <option value="upi">UPI</option>
                     <option value="card">Card</option>
                     <option value="cash">Cash</option>
+                    <option value="room_charge">Room Charge (PMS Folio)</option>
                   </select>
                 </div>
               </div>
+              {paymentMethod === 'room_charge' && (
+                <div>
+                  <label className="text-xs font-semibold text-amber-700">Select In-House Guest Stay *</label>
+                  <select
+                    required
+                    value={reservationId}
+                    onChange={(e) => {
+                      const rid = e.target.value;
+                      setReservationId(rid);
+                      const stay = inHouseStays.find((s: any) => s.id === rid);
+                      if (stay) {
+                        setGuestName(stay.guest_name || '');
+                        setGuestMobile(stay.guest_mobile || '');
+                      }
+                    }}
+                    className="w-full px-3 py-2 rounded-lg border border-amber-300 bg-amber-50 text-xs font-semibold"
+                  >
+                    <option value="">Choose checked-in room / guest...</option>
+                    {inHouseStays.map((r: any) => (
+                      <option key={r.id} value={r.id}>
+                        Room {r.rooms?.[0]?.roomNumber || '—'} · {r.guest_name} ({r.booking_reference})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setBookSlot(null)} className="px-4 py-2 rounded-lg border text-sm">Cancel</button>
                 <button type="submit" disabled={bookMut.isPending} className="px-5 py-2 rounded-lg bg-[#F00018] text-white text-sm font-bold">

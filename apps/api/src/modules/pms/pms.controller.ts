@@ -442,6 +442,8 @@ export class PmsController {
     const rows = await this.db.query<any>(
       `SELECT r.*, g.full_name AS guest_name, g.mobile AS guest_mobile, g.email AS guest_email,
               p.name AS property_name, p.code AS property_code,
+              bp.name AS b2b_partner_name, bp.code AS b2b_partner_code,
+              oc.display_name AS ota_channel_name, oc.channel_code AS ota_channel_code,
               COALESCE(
                 JSON_AGG(JSON_BUILD_OBJECT('roomId', rm.id, 'roomNumber', rm.room_number, 'roomName', rm.name, 'categoryName', rc.name, 'nightlyRate', rr.nightly_rate))
                 FILTER (WHERE rm.id IS NOT NULL), '[]'::json
@@ -449,11 +451,13 @@ export class PmsController {
        FROM reservations r
        JOIN guests g ON g.id = r.guest_id
        JOIN properties p ON p.id = r.property_id
+       LEFT JOIN b2b_partners bp ON bp.id = r.b2b_partner_id
+       LEFT JOIN ota_channels oc ON oc.id = r.ota_channel_id
        LEFT JOIN reservation_rooms rr ON rr.reservation_id = r.id
        LEFT JOIN rooms rm ON rm.id = rr.room_id
        LEFT JOIN room_categories rc ON rc.id = rr.category_id
        WHERE ${where}
-       GROUP BY r.id, g.full_name, g.mobile, g.email, p.name, p.code
+       GROUP BY r.id, g.full_name, g.mobile, g.email, p.name, p.code, bp.name, bp.code, oc.display_name, oc.channel_code
        ORDER BY r.created_at DESC`,
       params,
     );
@@ -596,6 +600,39 @@ export class PmsController {
         }
       }
 
+      // Resolve B2B partner allotment or direct B2B partner before pricing
+      let resolvedPartnerId: string | null = body.b2bPartnerId || null;
+      let resolvedAllotment: any = null;
+      let partnerCommissionPercent = 0;
+
+      if (body.b2bAllotmentId) {
+        const al = await tx.queryOne<any>(
+          `SELECT ba.*, bp.commission_percent
+           FROM b2b_allotments ba
+           JOIN b2b_partners bp ON bp.id = ba.partner_id
+           WHERE ba.id = $1 AND ba.property_id = $2 AND ba.organization_id = $3 AND ba.status = 'active'
+           FOR UPDATE`,
+          [body.b2bAllotmentId, propertyId, user.organizationId],
+        );
+        if (!al) throw new BadRequestException('Selected B2B allotment is not active for this property');
+        if (al.category_id !== room.cat_id) {
+          throw new BadRequestException('Selected room does not belong to the B2B partner allotment category');
+        }
+        if (Number(al.sold_count) >= Number(al.allotted_count)) {
+          throw new ConflictException('B2B partner allotment has no remaining units');
+        }
+        resolvedAllotment = al;
+        resolvedPartnerId = al.partner_id;
+        partnerCommissionPercent = Number(al.commission_percent || 0);
+      } else if (resolvedPartnerId) {
+        const partner = await tx.queryOne<any>(
+          `SELECT id, commission_percent FROM b2b_partners WHERE id = $1 AND organization_id = $2 AND status = 'active'`,
+          [resolvedPartnerId, user.organizationId],
+        );
+        if (!partner) throw new BadRequestException('Selected B2B partner is not active');
+        partnerCommissionPercent = Number(partner.commission_percent || 0);
+      }
+
       // Effective-date rate resolution
       const rateRule = await tx.queryOne<{ weekday_price: string; weekend_price: string }>(
         `SELECT weekday_price, weekend_price FROM room_rates
@@ -609,7 +646,9 @@ export class PmsController {
       const nightlyPrice =
         body.nightlyRate !== undefined
           ? toPaise(body.nightlyRate)
-          : toPaise(rateRule ? (isWeekend ? rateRule.weekend_price : rateRule.weekday_price) : room.base_price);
+          : resolvedAllotment && Number(resolvedAllotment.net_rate) > 0
+            ? toPaise(resolvedAllotment.net_rate)
+            : toPaise(rateRule ? (isWeekend ? rateRule.weekend_price : rateRule.weekday_price) : room.base_price);
 
       const subtotalPaise = nightlyPrice * nights;
       const discountPaise = body.discountAmount ? toPaise(body.discountAmount) : 0;
@@ -621,14 +660,23 @@ export class PmsController {
       const totalPaise = taxablePaise + taxPaise;
       const advancePaise = body.advancePaid ? toPaise(body.advancePaid) : 0;
       const balancePaise = Math.max(0, totalPaise - advancePaise);
+      const commissionPaise =
+        resolvedPartnerId && (!resolvedAllotment || Number(resolvedAllotment.net_rate) <= 0)
+          ? Math.round((taxablePaise * partnerCommissionPercent) / 100)
+          : 0;
+      const effectiveSource =
+        resolvedPartnerId && (!body.source || body.source === 'direct')
+          ? 'b2b_partner'
+          : body.source || 'direct';
 
       const bookingRef = generateCode(room.property_code);
       const resRow = await tx.queryOne<any>(
         `INSERT INTO reservations
          (organization_id, property_id, booking_reference, guest_id, check_in_date, check_out_date,
           adults, children, status, source, subtotal_amount, discount_amount, tax_amount,
-          total_amount, advance_paid, balance_due, special_requests, idempotency_key, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+          total_amount, advance_paid, balance_due, special_requests, idempotency_key,
+          b2b_partner_id, b2b_allotment_id, commission_amount, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
          RETURNING *`,
         [
           user.organizationId,
@@ -640,7 +688,7 @@ export class PmsController {
           body.adults ?? 2,
           body.children ?? 0,
           body.status || 'confirmed',
-          body.source || 'direct',
+          effectiveSource,
           formatMoney(subtotalPaise),
           formatMoney(discountPaise),
           formatMoney(taxPaise),
@@ -649,6 +697,9 @@ export class PmsController {
           formatMoney(balancePaise),
           body.specialRequests || null,
           body.idempotencyKey || null,
+          resolvedPartnerId,
+          resolvedAllotment?.id || null,
+          formatMoney(commissionPaise),
           user.userId,
         ],
       );
@@ -689,18 +740,10 @@ export class PmsController {
       }
 
       // F3: If linked to a B2B partner allotment, increment partner sold_count atomically
-      if (body.b2bAllotmentId) {
-        const al = await tx.queryOne<any>(
-          `SELECT * FROM b2b_allotments WHERE id = $1 AND property_id = $2 AND status = 'active' FOR UPDATE`,
-          [body.b2bAllotmentId, propertyId],
-        );
-        if (!al) throw new BadRequestException('Selected B2B allotment is not active');
-        if (Number(al.sold_count) >= Number(al.allotted_count)) {
-          throw new ConflictException('B2B partner allotment has no remaining units');
-        }
+      if (resolvedAllotment) {
         await tx.query(
           `UPDATE b2b_allotments SET sold_count = sold_count + 1, updated_at = NOW() WHERE id = $1`,
-          [al.id],
+          [resolvedAllotment.id],
         );
       }
 
@@ -742,21 +785,38 @@ export class PmsController {
     if (!allowed.includes(body.status)) {
       throw new BadRequestException(`Invalid status transition: ${body.status}`);
     }
-    const existing = await this.db.queryOne<any>(
-      `SELECT * FROM reservations WHERE id = $1 AND organization_id = $2`,
-      [id, user.organizationId],
-    );
-    if (!existing) throw new NotFoundException('Reservation not found');
-    assertSinglePropertyAccess(user, existing.property_id);
+    const { existing, updated } = await this.db.transaction(async (tx) => {
+      const existingRow = await tx.queryOne<any>(
+        `SELECT * FROM reservations WHERE id = $1 AND organization_id = $2 FOR UPDATE`,
+        [id, user.organizationId],
+      );
+      if (!existingRow) throw new NotFoundException('Reservation not found');
+      assertSinglePropertyAccess(user, existingRow.property_id);
+      if (['checked_in', 'checked_out'].includes(existingRow.status) && ['cancelled', 'no_show'].includes(body.status)) {
+        throw new BadRequestException(`Cannot change reservation from ${existingRow.status} to ${body.status}`);
+      }
 
-    const updated = await this.db.queryOne<any>(
-      `UPDATE reservations
-       SET status = $1::varchar,
-           cancellation_reason = COALESCE($2, cancellation_reason),
-           updated_at = NOW()
-       WHERE id = $3 RETURNING *`,
-      [body.status, body.reason || null, id],
-    );
+      const updatedRow = await tx.queryOne<any>(
+        `UPDATE reservations
+         SET status = $1::varchar,
+             cancellation_reason = COALESCE($2, cancellation_reason),
+             updated_at = NOW()
+         WHERE id = $3 RETURNING *`,
+        [body.status, body.reason || null, id],
+      );
+
+      // Restore B2B partner allotment sold_count when cancelling/no-showing an active B2B booking
+      const wasActive = ['tentative', 'confirmed', 'checked_in'].includes(existingRow.status);
+      const isNowInactive = ['cancelled', 'no_show'].includes(body.status);
+      if (wasActive && isNowInactive && existingRow.b2b_allotment_id) {
+        await tx.query(
+          `UPDATE b2b_allotments SET sold_count = GREATEST(0, sold_count - 1), updated_at = NOW() WHERE id = $1`,
+          [existingRow.b2b_allotment_id],
+        );
+      }
+
+      return { existing: existingRow, updated: updatedRow };
+    });
     await this.audit.log({
       organizationId: user.organizationId,
       propertyId: existing.property_id,
@@ -796,8 +856,10 @@ export class PmsController {
       assertSinglePropertyAccess(user, res.property_id);
 
       const amtPaise = toPaise(body.amount);
+      const folio = await tx.queryOne<any>(`SELECT * FROM guest_folios WHERE reservation_id = $1 FOR UPDATE`, [id]);
       const newPaidPaise = toPaise(res.advance_paid) + amtPaise;
-      const newBalancePaise = Math.max(0, toPaise(res.total_amount) - newPaidPaise);
+      const effectiveTotalPaise = folio ? toPaise(folio.total_charges) : toPaise(res.total_amount);
+      const newBalancePaise = Math.max(0, effectiveTotalPaise - newPaidPaise);
 
       const payment = await tx.queryOne(
         `INSERT INTO payments
@@ -827,7 +889,6 @@ export class PmsController {
       );
 
       // Sync active folio if checked-in
-      const folio = await tx.queryOne<any>(`SELECT * FROM guest_folios WHERE reservation_id = $1`, [id]);
       if (folio) {
         const fPaid = toPaise(folio.total_payments) + amtPaise;
         const fBal = Math.max(0, toPaise(folio.total_charges) - fPaid);
@@ -1087,17 +1148,24 @@ export class PmsController {
           ],
         );
       }
-      return { reservationId: id, folio };
+      return { reservationId: id, propertyId: res.property_id, folio };
     });
 
     await this.audit.log({
       organizationId: user.organizationId,
+      propertyId: result.propertyId,
       userId: user.userId,
       action: 'checkin',
       module: 'pms',
       recordId: id,
     });
-    return result;
+    this.events.emit({
+      organizationId: user.organizationId,
+      propertyId: result.propertyId,
+      type: 'booking',
+      action: 'checked_in',
+    });
+    return { reservationId: result.reservationId, folio: result.folio };
   }
 
   @Get('reservations/:id/folio')
@@ -1316,18 +1384,25 @@ export class PmsController {
         );
       }
 
-      return { invoice, invoices: generatedInvoices, balanceDue: formatMoney(balanceDuePaise) };
+      return { invoice, invoices: generatedInvoices, balanceDue: formatMoney(balanceDuePaise), propertyId: res.property_id };
     });
 
     await this.audit.log({
       organizationId: user.organizationId,
+      propertyId: result.propertyId,
       userId: user.userId,
       action: 'checkout',
       module: 'pms',
       recordId: id,
       newValue: { invoiceNumber: result.invoice.invoice_number, total: result.invoice.total_amount },
     });
-    return result;
+    this.events.emit({
+      organizationId: user.organizationId,
+      propertyId: result.propertyId,
+      type: 'booking',
+      action: 'checked_out',
+    });
+    return { invoice: result.invoice, invoices: result.invoices, balanceDue: result.balanceDue };
   }
 
   @Get('housekeeping')

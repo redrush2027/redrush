@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
 import { DatabaseService } from '../../core/database.service';
+import { EventsService } from '../../core/events.service';
 import { generateCode } from '../../core/crypto.util';
 import {
   JwtAuthGuard,
@@ -28,7 +29,10 @@ import { toPaise, formatMoney } from '@rentcot/shared';
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller('pms/activities')
 export class ActivitiesController {
-  constructor(private readonly db: DatabaseService) {}
+  constructor(
+    private readonly db: DatabaseService,
+    private readonly events: EventsService,
+  ) {}
 
   private async ensureDefaultSlots(organizationId: string, propertyId: string): Promise<void> {
     const existing = await this.db.queryOne<{ cnt: number }>(
@@ -135,13 +139,15 @@ export class ActivitiesController {
       guestMobile?: string;
       quantity: number;
       paymentMethod?: string;
+      reservationId?: string;
+      postToRoomFolio?: boolean;
     },
   ) {
     if (!body.slotId || !body.bookingDate || !body.guestName || !body.quantity || body.quantity <= 0) {
       throw new BadRequestException('slotId, bookingDate, guestName, and positive quantity are required');
     }
 
-    const booking = await this.db.transaction(async (tx) => {
+    const result = await this.db.transaction(async (tx) => {
       const slot = await tx.queryOne<any>(
         `SELECT * FROM activity_slots WHERE id = $1 AND organization_id = $2 FOR UPDATE`,
         [body.slotId, user.organizationId],
@@ -163,12 +169,31 @@ export class ActivitiesController {
       const subtotalPaise = unitPaise * Number(body.quantity);
       const taxPaise = Math.round((subtotalPaise * Number(slot.tax_rate_percent || 18)) / 100);
       const totalPaise = subtotalPaise + taxPaise;
+      const isRoomCharge = Boolean(body.postToRoomFolio || body.paymentMethod === 'room_charge');
 
-      const created = await tx.queryOne(
+      let activeStay: any = null;
+      if (isRoomCharge) {
+        if (!body.reservationId) {
+          throw new BadRequestException('An active checked-in reservationId is required to post an Activity Slot to Room Folio');
+        }
+        activeStay = await tx.queryOne<any>(
+          `SELECT r.*, gf.id AS folio_id, gf.total_charges, gf.total_payments
+           FROM reservations r
+           JOIN guest_folios gf ON gf.reservation_id = r.id
+           WHERE r.id = $1 AND r.organization_id = $2 AND r.status = 'checked_in' AND gf.status = 'open'
+           FOR UPDATE`,
+          [body.reservationId, user.organizationId],
+        );
+        if (!activeStay) {
+          throw new BadRequestException('No active checked-in guest stay/folio found for room charge');
+        }
+      }
+
+      const created = await tx.queryOne<any>(
         `INSERT INTO activity_slot_bookings
          (organization_id, property_id, slot_id, booking_reference, booking_date, guest_name, guest_mobile,
-          quantity, unit_price, tax_amount, total_amount, payment_method, created_by)
-         VALUES ($1,$2,$3,$4,$5::date,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+          reservation_id, quantity, unit_price, tax_amount, total_amount, payment_method, created_by)
+         VALUES ($1,$2,$3,$4,$5::date,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
         [
           user.organizationId,
           slot.property_id,
@@ -177,31 +202,67 @@ export class ActivitiesController {
           body.bookingDate,
           body.guestName.trim(),
           body.guestMobile || null,
+          activeStay?.id || body.reservationId || null,
           Number(body.quantity),
           formatMoney(unitPaise),
           formatMoney(taxPaise),
           formatMoney(totalPaise),
-          body.paymentMethod || 'upi',
+          isRoomCharge ? 'room_charge' : body.paymentMethod || 'upi',
           user.userId,
         ],
       );
 
-      await tx.query(
-        `INSERT INTO payments (organization_id, property_id, payment_reference, amount, payment_method, status, notes, recorded_by)
-         VALUES ($1,$2,$3,$4,$5,'paid',$6,$7)`,
-        [
-          user.organizationId,
-          slot.property_id,
-          generateCode('PAY'),
-          formatMoney(totalPaise),
-          body.paymentMethod || 'upi',
-          `Activity Slot: ${slot.name} (${body.guestName})`,
-          user.userId,
-        ],
-      );
-      return created;
+      if (isRoomCharge && activeStay) {
+        await tx.query(
+          `INSERT INTO folio_charges
+           (organization_id, property_id, folio_id, charge_type, folio_bucket, reference_id, description, quantity, unit_price, tax_amount, total_amount, posted_by)
+           VALUES ($1,$2,$3,'pos_activity','activities',$4,$5,$6,$7,$8,$9,$10)`,
+          [
+            user.organizationId,
+            activeStay.property_id,
+            activeStay.folio_id,
+            created.id,
+            `Activity Slot: ${slot.name} (${body.bookingDate} ${slot.start_time})`,
+            Number(body.quantity),
+            formatMoney(unitPaise),
+            formatMoney(taxPaise),
+            formatMoney(totalPaise),
+            user.userId,
+          ],
+        );
+        const newCharges = toPaise(activeStay.total_charges) + totalPaise;
+        const newBalance = Math.max(0, newCharges - toPaise(activeStay.total_payments));
+        await tx.query(
+          `UPDATE guest_folios SET total_charges = $1, balance_due = $2, updated_at = NOW() WHERE id = $3`,
+          [formatMoney(newCharges), formatMoney(newBalance), activeStay.folio_id],
+        );
+        await tx.query(
+          `UPDATE reservations SET balance_due = $1, updated_at = NOW() WHERE id = $2`,
+          [formatMoney(newBalance), activeStay.id],
+        );
+      } else {
+        await tx.query(
+          `INSERT INTO payments (organization_id, property_id, payment_reference, reservation_id, amount, payment_method, status, notes, recorded_by)
+           VALUES ($1,$2,$3,$4,$5,$6,'paid',$7,$8)`,
+          [
+            user.organizationId,
+            slot.property_id,
+            generateCode('PAY'),
+            body.reservationId || null,
+            formatMoney(totalPaise),
+            body.paymentMethod || 'upi',
+            `Activity Slot: ${slot.name} (${body.guestName})`,
+            user.userId,
+          ],
+        );
+      }
+
+      return { booking: created, folioPosted: isRoomCharge, propertyId: activeStay?.property_id || slot.property_id };
     });
 
-    return { booking };
+    if (result.folioPosted) {
+      this.events.emit({ organizationId: user.organizationId, propertyId: result.propertyId, type: 'booking', action: 'activity_folio_charged' });
+    }
+    return { booking: result.booking, folioPosted: result.folioPosted };
   }
 }

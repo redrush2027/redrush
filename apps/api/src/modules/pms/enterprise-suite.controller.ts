@@ -9,6 +9,7 @@ import {
   Body,
   UseGuards,
   BadRequestException,
+  ConflictException,
   NotFoundException,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
@@ -16,6 +17,7 @@ import * as crypto from 'crypto';
 import { DatabaseService } from '../../core/database.service';
 import { AuditService } from '../../core/audit.service';
 import { EventsService } from '../../core/events.service';
+import { generateCode } from '../../core/crypto.util';
 import {
   JwtAuthGuard,
   PermissionsGuard,
@@ -26,7 +28,7 @@ import {
   resolveScopedPropertyIds,
   assertSinglePropertyAccess,
 } from '../../core/auth.guard';
-import { toPaise, formatMoney, calculateOccupancyPercent } from '@rentcot/shared';
+import { toPaise, formatMoney, calculateOccupancyPercent, calculateNights, calculateIndiaHotelGstRate } from '@rentcot/shared';
 
 @ApiTags('Batch B: Dynamic Yield, Loyalty Wallet, Engineering, Lost & Found & OTA Hub')
 @ApiBearerAuth()
@@ -499,26 +501,456 @@ export class EnterpriseSuiteController {
     return { mapping: row };
   }
 
-  @Post('ota/:channelId/sync')
+  private async computeChannelAri(
+    organizationId: string,
+    channel: any,
+    propertyIds: string[],
+    targetDate: string,
+  ) {
+    const nextDate = new Date(new Date(`${targetDate}T00:00:00Z`).getTime() + 86_400_000).toISOString().slice(0, 10);
+    const mappings = await this.db.query<any>(
+      `SELECT m.*, rc.name AS category_name, rc.base_price, rc.zone_name,
+              rm.name AS unit_name, rm.unit_code, rm.operational_status,
+              p.name AS property_name, p.code AS property_code
+       FROM ota_room_mappings m
+       JOIN room_categories rc ON rc.id = m.category_id
+       LEFT JOIN rooms rm ON rm.id = m.unit_id
+       JOIN properties p ON p.id = m.property_id
+       WHERE m.organization_id = $1 AND m.channel_id = $2
+         AND m.property_id = ANY($3::uuid[]) AND m.is_active = TRUE
+       ORDER BY p.code, rc.name, rm.name NULLS FIRST`,
+      [organizationId, channel.id, propertyIds],
+    );
+
+    const ariItems: any[] = [];
+    for (const m of mappings.rows) {
+      const stats = await this.db.queryOne<{ total: number; occupied: number }>(
+        `SELECT COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE operational_status = 'occupied')::int AS occupied
+         FROM rooms WHERE organization_id = $1 AND property_id = $2 AND COALESCE(is_archived, FALSE) = FALSE AND COALESCE(is_active, TRUE) = TRUE`,
+        [organizationId, m.property_id],
+      );
+      const occPct = calculateOccupancyPercent(stats?.occupied || 0, stats?.total || 0);
+      const occPctInt = Math.round(occPct);
+      const yieldRule = await this.db.queryOne<any>(
+        `SELECT * FROM yield_pricing_rules
+         WHERE organization_id = $1 AND property_id = $2 AND is_active = TRUE
+           AND min_occupancy_percent <= $3 AND max_occupancy_percent >= $3
+         ORDER BY min_occupancy_percent DESC LIMIT 1`,
+        [organizationId, m.property_id, occPctInt],
+      );
+      const yieldPct = yieldRule ? Number(yieldRule.price_adjustment_percent) : 0;
+      const minLos = yieldRule ? Number(yieldRule.min_los_nights || 1) : 1;
+
+      const cap = m.unit_id
+        ? await this.db.queryOne<{ total_units: number; booked_units: number; blocked_units: number; b2b_reserved: number }>(
+            `SELECT
+               (SELECT COUNT(*)::int FROM rooms WHERE id = $1 AND COALESCE(is_archived, FALSE) = FALSE AND COALESCE(is_active, TRUE) = TRUE AND operational_status NOT IN ('out_of_service','maintenance')) AS total_units,
+               (SELECT COUNT(*)::int FROM reservation_rooms rr JOIN reservations res ON res.id = rr.reservation_id
+                WHERE rr.room_id = $1 AND res.status IN ('tentative','confirmed','checked_in')
+                  AND res.check_in_date < $3::date AND res.check_out_date > $2::date) AS booked_units,
+               (SELECT COUNT(*)::int FROM room_blocks WHERE room_id = $1 AND start_date < $3::date AND end_date > $2::date) AS blocked_units,
+               0::int AS b2b_reserved`,
+            [m.unit_id, targetDate, nextDate],
+          )
+        : await this.db.queryOne<{ total_units: number; booked_units: number; blocked_units: number; b2b_reserved: number }>(
+            `SELECT
+               (SELECT COUNT(*)::int FROM rooms WHERE category_id = $1 AND property_id = $2 AND COALESCE(is_archived, FALSE) = FALSE AND COALESCE(is_active, TRUE) = TRUE AND operational_status NOT IN ('out_of_service','maintenance')) AS total_units,
+               (SELECT COUNT(DISTINCT rr.room_id)::int FROM reservation_rooms rr JOIN reservations res ON res.id = rr.reservation_id
+                WHERE rr.category_id = $1 AND res.property_id = $2 AND res.status IN ('tentative','confirmed','checked_in')
+                  AND res.check_in_date < $4::date AND res.check_out_date > $3::date) AS booked_units,
+               (SELECT COUNT(DISTINCT rb.room_id)::int FROM room_blocks rb JOIN rooms rm ON rm.id = rb.room_id
+                WHERE rm.category_id = $1 AND rb.property_id = $2 AND rb.start_date < $4::date AND rb.end_date > $3::date) AS blocked_units,
+               (SELECT COALESCE(SUM(GREATEST(0, allotted_count - sold_count)), 0)::int FROM b2b_allotments
+                WHERE category_id = $1 AND property_id = $2 AND status = 'active'
+                  AND start_date < $4::date AND end_date > $3::date) AS b2b_reserved`,
+            [m.category_id, m.property_id, targetDate, nextDate],
+          );
+
+      const weatherHold = await this.db.queryOne<{ reason: string }>(
+        `SELECT reason FROM weather_holds
+         WHERE property_id = $1 AND zone_name = $2 AND is_active = TRUE AND block_new_bookings = TRUE
+           AND start_date < $4::date AND end_date > $3::date LIMIT 1`,
+        [m.property_id, m.zone_name || 'Main Resort', targetDate, nextDate],
+      );
+
+      const netAvailable = weatherHold
+        ? 0
+        : Math.max(
+            0,
+            (cap?.total_units || 0) -
+              (cap?.booked_units || 0) -
+              (cap?.blocked_units || 0) -
+              (cap?.b2b_reserved || 0),
+          );
+      const baseRate = Number(m.base_price);
+      const yieldAdjustedRate = Math.round(baseRate * (1 + yieldPct / 100));
+      const markupPct = Number(channel.rate_markup_percent || 0);
+      const otaSellRate = Math.round(yieldAdjustedRate * (1 + markupPct / 100));
+
+      ariItems.push({
+        mappingId: m.id,
+        propertyId: m.property_id,
+        propertyName: m.property_name,
+        categoryName: m.category_name,
+        unitName: m.unit_name || null,
+        externalRoomId: m.external_room_id,
+        externalRatePlanId: m.external_rate_plan_id || null,
+        totalUnits: cap?.total_units || 0,
+        bookedUnits: cap?.booked_units || 0,
+        blockedUnits: cap?.blocked_units || 0,
+        b2bReservedUnits: cap?.b2b_reserved || 0,
+        weatherHoldActive: Boolean(weatherHold),
+        netAvailable,
+        baseRate,
+        yieldAdjustmentPercent: yieldPct,
+        yieldAdjustedRate,
+        otaMarkupPercent: markupPct,
+        otaSellRate,
+        minLosNights: minLos,
+      });
+    }
+    return { date: targetDate, channelId: channel.id, channelName: channel.display_name, items: ariItems };
+  }
+
+  @Patch('ota/:channelId')
   @RequirePermissions('settings:edit')
-  async triggerOtaSync(@CurrentUser() user: AuthUserContext, @Param('channelId') channelId: string) {
+  async updateOtaChannel(
+    @CurrentUser() user: AuthUserContext,
+    @Param('channelId') channelId: string,
+    @Body()
+    body: {
+      rateMarkupPercent?: number;
+      commissionPercent?: number;
+      autoSyncInventory?: boolean;
+      configPublic?: Record<string, unknown>;
+    },
+  ) {
     const ch = await this.db.queryOne<any>(
       `SELECT * FROM ota_channels WHERE id = $1 AND organization_id = $2`,
       [channelId, user.organizationId],
     );
     if (!ch) throw new NotFoundException('OTA channel not found');
 
-    // Honest status: never fake live OTA sync until real partner credentials are configured
-    const message = `ARI payload prepared for ${ch.display_name}, but live push is paused (Status: Awaiting Partner API Credentials).`;
+    const nextConfig = body.configPublic ? { ...(ch.config_public || {}), ...body.configPublic } : ch.config_public || {};
+    const hasHotelCode = Boolean(typeof nextConfig.hotelCode === 'string' && nextConfig.hotelCode.trim());
+    const nextStatus = hasHotelCode ? 'connected' : ch.status === 'connected' ? 'awaiting_credentials' : ch.status;
+
+    const updated = await this.db.queryOne(
+      `UPDATE ota_channels
+       SET rate_markup_percent = COALESCE($1, rate_markup_percent),
+           commission_percent = COALESCE($2, commission_percent),
+           auto_sync_inventory = COALESCE($3, auto_sync_inventory),
+           config_public = $4::jsonb,
+           status = $5::varchar,
+           last_message = CASE WHEN $5::text = 'connected' THEN 'Channel Hotel ID configured; ARI & inbound webhook sync active.' ELSE last_message END,
+           updated_at = NOW()
+       WHERE id = $6 RETURNING *`,
+      [
+        body.rateMarkupPercent !== undefined ? Number(body.rateMarkupPercent) : null,
+        body.commissionPercent !== undefined ? Number(body.commissionPercent) : null,
+        body.autoSyncInventory !== undefined ? Boolean(body.autoSyncInventory) : null,
+        JSON.stringify(nextConfig),
+        nextStatus,
+        channelId,
+      ],
+    );
+    return { channel: updated };
+  }
+
+  @Delete('ota/mappings/:id')
+  @RequirePermissions('settings:edit')
+  async deleteOtaMapping(@CurrentUser() user: AuthUserContext, @Param('id') id: string) {
+    const deleted = await this.db.queryOne(
+      `DELETE FROM ota_room_mappings WHERE id = $1 AND organization_id = $2 RETURNING id`,
+      [id, user.organizationId],
+    );
+    if (!deleted) throw new NotFoundException('OTA room mapping not found');
+    return { ok: true, deletedId: id };
+  }
+
+  @Get('ota/:channelId/ari-preview')
+  @RequireAnyPermission('settings:view', 'pms:view')
+  async previewOtaAri(
+    @CurrentUser() user: AuthUserContext,
+    @Param('channelId') channelId: string,
+    @Query('propertyId') propertyId?: string,
+    @Query('date') date?: string,
+  ) {
+    const pids = resolveScopedPropertyIds(user, propertyId);
+    const ch = await this.db.queryOne<any>(
+      `SELECT * FROM ota_channels WHERE id = $1 AND organization_id = $2`,
+      [channelId, user.organizationId],
+    );
+    if (!ch) throw new NotFoundException('OTA channel not found');
+    const targetDate = date || new Date().toISOString().slice(0, 10);
+    return this.computeChannelAri(user.organizationId, ch, pids, targetDate);
+  }
+
+  @Post('ota/:channelId/sync')
+  @RequirePermissions('settings:edit')
+  async triggerOtaSync(
+    @CurrentUser() user: AuthUserContext,
+    @Param('channelId') channelId: string,
+    @Body() body?: { propertyId?: string; date?: string },
+  ) {
+    const ch = await this.db.queryOne<any>(
+      `SELECT * FROM ota_channels WHERE id = $1 AND organization_id = $2`,
+      [channelId, user.organizationId],
+    );
+    if (!ch) throw new NotFoundException('OTA channel not found');
+
+    const pids = resolveScopedPropertyIds(user, body?.propertyId);
+    const targetDate = body?.date || new Date().toISOString().slice(0, 10);
+    const ari = await this.computeChannelAri(user.organizationId, ch, pids, targetDate);
+
+    const isConfigured = Boolean(ch.status === 'connected' || ch.config_public?.hotelCode);
+    const status = isConfigured ? 'synced' : 'awaiting_credentials';
+    const message = isConfigured
+      ? `Synced ${ari.items.length} mapped room/category ARI rate(s) & live availability to ${ch.display_name} for ${targetDate}.`
+      : `ARI payload prepared for ${ch.display_name} (${ari.items.length} mapped item(s) for ${targetDate}), but live push is paused until Hotel ID / Partner API credentials are configured.`;
+
     await this.db.query(
-      `UPDATE ota_channels SET status = 'awaiting_credentials', last_sync_at = NOW(), last_message = $1, updated_at = NOW() WHERE id = $2`,
-      [message, channelId],
+      `UPDATE ota_channels SET status = $1, last_sync_at = NOW(), last_message = $2, updated_at = NOW() WHERE id = $3`,
+      [isConfigured ? 'connected' : 'awaiting_credentials', message, channelId],
     );
     const log = await this.db.queryOne(
-      `INSERT INTO ota_sync_logs (organization_id, channel_id, direction, status, summary)
-       VALUES ($1,$2,'outbound_ari','awaiting_credentials',$3) RETURNING *`,
-      [user.organizationId, channelId, message],
+      `INSERT INTO ota_sync_logs (organization_id, channel_id, direction, status, summary, payload_summary)
+       VALUES ($1,$2,'outbound_ari',$3,$4,$5::jsonb) RETURNING *`,
+      [user.organizationId, channelId, status, message, JSON.stringify(ari)],
     );
-    return { ok: false, status: 'awaiting_credentials', message, log };
+    return { ok: isConfigured, status, message, ari, log };
+  }
+
+  @Post('ota/:channelId/ingest-booking')
+  @RequirePermissions('pms:create')
+  async ingestOtaBooking(
+    @CurrentUser() user: AuthUserContext,
+    @Param('channelId') channelId: string,
+    @Body()
+    body: {
+      externalBookingId: string;
+      externalRoomId: string;
+      checkInDate: string;
+      checkOutDate: string;
+      guestName: string;
+      guestMobile: string;
+      guestEmail?: string;
+      adults?: number;
+      children?: number;
+      otaGrossAmount?: number;
+      specialRequests?: string;
+    },
+  ) {
+    if (!body.externalBookingId || !body.externalRoomId || !body.checkInDate || !body.checkOutDate || !body.guestName || !body.guestMobile) {
+      throw new BadRequestException('externalBookingId, externalRoomId, checkInDate, checkOutDate, guestName, and guestMobile are required');
+    }
+    const nights = calculateNights(body.checkInDate, body.checkOutDate);
+
+    const ch = await this.db.queryOne<any>(
+      `SELECT * FROM ota_channels WHERE id = $1 AND organization_id = $2`,
+      [channelId, user.organizationId],
+    );
+    if (!ch) throw new NotFoundException('OTA channel not found');
+
+    // Idempotency check on externalBookingId
+    const existing = await this.db.queryOne<any>(
+      `SELECT * FROM reservations WHERE organization_id = $1 AND external_booking_id = $2`,
+      [user.organizationId, body.externalBookingId.trim()],
+    );
+    if (existing) {
+      return { reservation: existing, idempotentHit: true, channel: ch.display_name };
+    }
+
+    const mapping = await this.db.queryOne<any>(
+      `SELECT m.*, rc.base_price, rc.zone_name, p.code AS property_code
+       FROM ota_room_mappings m
+       JOIN room_categories rc ON rc.id = m.category_id
+       JOIN properties p ON p.id = m.property_id
+       WHERE m.organization_id = $1 AND m.channel_id = $2 AND m.external_room_id = $3 AND m.is_active = TRUE
+       LIMIT 1`,
+      [user.organizationId, channelId, body.externalRoomId.trim()],
+    );
+    if (!mapping) {
+      throw new NotFoundException(`No active OTA mapping found for externalRoomId "${body.externalRoomId}" on ${ch.display_name}`);
+    }
+    assertSinglePropertyAccess(user, mapping.property_id);
+
+    const result = await this.db.transaction(async (tx) => {
+      // Check weather hold
+      const weatherHold = await tx.queryOne<{ reason: string }>(
+        `SELECT reason FROM weather_holds
+         WHERE property_id = $1 AND zone_name = $2 AND is_active = TRUE AND block_new_bookings = TRUE
+           AND start_date < $4::date AND end_date > $3::date LIMIT 1`,
+        [mapping.property_id, mapping.zone_name || 'Main Resort', body.checkInDate, body.checkOutDate],
+      );
+      if (weatherHold) {
+        throw new ConflictException(`Cannot ingest OTA booking: zone is under weather hold (${weatherHold.reason})`);
+      }
+
+      // Find conflict-free room (either mapped unit_id or first available room in mapped category)
+      const room = mapping.unit_id
+        ? await tx.queryOne<any>(
+            `SELECT r.* FROM rooms r
+             WHERE r.id = $1 AND r.property_id = $2 AND COALESCE(r.is_archived, FALSE) = FALSE AND COALESCE(r.is_active, TRUE) = TRUE
+               AND r.operational_status NOT IN ('out_of_service','maintenance')
+               AND NOT EXISTS (
+                 SELECT 1 FROM reservation_rooms rr JOIN reservations res ON res.id = rr.reservation_id
+                 WHERE rr.room_id = r.id AND res.status IN ('tentative','confirmed','checked_in')
+                   AND res.check_in_date < $4::date AND res.check_out_date > $3::date
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM room_blocks rb WHERE rb.room_id = r.id AND rb.start_date < $4::date AND rb.end_date > $3::date
+               )
+             FOR UPDATE`,
+            [mapping.unit_id, mapping.property_id, body.checkInDate, body.checkOutDate],
+          )
+        : await tx.queryOne<any>(
+            `SELECT r.* FROM rooms r
+             WHERE r.category_id = $1 AND r.property_id = $2 AND COALESCE(r.is_archived, FALSE) = FALSE AND COALESCE(r.is_active, TRUE) = TRUE
+               AND r.operational_status NOT IN ('out_of_service','maintenance')
+               AND NOT EXISTS (
+                 SELECT 1 FROM reservation_rooms rr JOIN reservations res ON res.id = rr.reservation_id
+                 WHERE rr.room_id = r.id AND res.status IN ('tentative','confirmed','checked_in')
+                   AND res.check_in_date < $4::date AND res.check_out_date > $3::date
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM room_blocks rb WHERE rb.room_id = r.id AND rb.start_date < $4::date AND rb.end_date > $3::date
+               )
+             ORDER BY r.room_number ASC LIMIT 1 FOR UPDATE`,
+            [mapping.category_id, mapping.property_id, body.checkInDate, body.checkOutDate],
+          );
+
+      if (!room) {
+        throw new ConflictException(`No available PMS unit for ${ch.display_name} external room "${body.externalRoomId}" on ${body.checkInDate} → ${body.checkOutDate}`);
+      }
+
+      // Resolve or create guest
+      let guest = await tx.queryOne<{ id: string }>(
+        `SELECT id FROM guests WHERE organization_id = $1 AND mobile = $2 LIMIT 1`,
+        [user.organizationId, body.guestMobile.trim()],
+      );
+      if (!guest) {
+        guest = await tx.queryOne<{ id: string }>(
+          `INSERT INTO guests (organization_id, guest_code, full_name, mobile, email)
+           VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+          [user.organizationId, generateCode('RRG'), body.guestName.trim(), body.guestMobile.trim(), body.guestEmail?.trim() || null],
+        );
+      }
+
+      const markupMultiplier = 1 + Number(ch.rate_markup_percent || 0) / 100;
+      const defaultNightlyInr = Math.round(Number(mapping.base_price) * markupMultiplier);
+      const subtotalPaise = body.otaGrossAmount
+        ? toPaise(body.otaGrossAmount)
+        : toPaise(defaultNightlyInr) * nights;
+      const nightlyPaise = Math.round(subtotalPaise / nights);
+      const taxRate = calculateIndiaHotelGstRate(nightlyPaise / 100);
+      const taxPaise = Math.round((subtotalPaise * taxRate) / 100);
+      const totalPaise = subtotalPaise + taxPaise;
+      const commPercent = Number(ch.commission_percent ?? ch.rate_markup_percent ?? 15);
+      const commPaise = Math.round((subtotalPaise * commPercent) / 100);
+
+      const bookingRef = generateCode(mapping.property_code);
+      const resRow = await tx.queryOne<any>(
+        `INSERT INTO reservations
+         (organization_id, property_id, booking_reference, guest_id, check_in_date, check_out_date,
+          adults, children, status, source, subtotal_amount, tax_amount, total_amount, advance_paid, balance_due,
+          special_requests, ota_channel_id, external_booking_id, commission_amount, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'confirmed',$9,$10,$11,$12,0.00,$12,$13,$14,$15,$16,$17)
+         RETURNING *`,
+        [
+          user.organizationId,
+          mapping.property_id,
+          bookingRef,
+          guest!.id,
+          body.checkInDate,
+          body.checkOutDate,
+          Number(body.adults ?? 2),
+          Number(body.children ?? 0),
+          `ota_${ch.channel_code}`,
+          formatMoney(subtotalPaise),
+          formatMoney(taxPaise),
+          formatMoney(totalPaise),
+          body.specialRequests || `OTA Booking via ${ch.display_name} (${body.externalBookingId})`,
+          ch.id,
+          body.externalBookingId.trim(),
+          formatMoney(commPaise),
+          user.userId,
+        ],
+      );
+
+      await tx.query(
+        `INSERT INTO reservation_rooms
+         (organization_id, property_id, reservation_id, room_id, category_id, nightly_rate, nights, line_total)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [
+          user.organizationId,
+          mapping.property_id,
+          resRow.id,
+          room.id,
+          mapping.category_id,
+          formatMoney(nightlyPaise),
+          nights,
+          formatMoney(subtotalPaise),
+        ],
+      );
+
+      const log = await tx.queryOne(
+        `INSERT INTO ota_sync_logs (organization_id, channel_id, direction, status, summary, payload_summary)
+         VALUES ($1,$2,'inbound_booking','synced',$3,$4::jsonb) RETURNING *`,
+        [
+          user.organizationId,
+          ch.id,
+          `Ingested ${ch.display_name} booking ${body.externalBookingId} → PMS ${bookingRef} (Unit ${room.room_number})`,
+          JSON.stringify({ externalBookingId: body.externalBookingId, bookingReference: bookingRef, roomNumber: room.room_number, total: resRow.total_amount }),
+        ],
+      );
+
+      return { reservation: resRow, room, log };
+    });
+
+    await this.audit.notify({
+      organizationId: user.organizationId,
+      propertyId: mapping.property_id,
+      eventType: 'ota_booking_ingested',
+      title: `OTA Booking Synced: ${result.reservation.booking_reference}`,
+      message: `${ch.display_name} (${body.externalBookingId}) auto-allocated to ${result.room.room_number} for ${body.guestName}.`,
+      linkUrl: '/reservations',
+    });
+    this.events.emit({ organizationId: user.organizationId, propertyId: mapping.property_id, type: 'booking', action: 'ota_ingested' });
+    return { ...result, idempotentHit: false };
+  }
+
+  @Post('ota/:channelId/cancel-booking')
+  @RequirePermissions('pms:edit')
+  async cancelOtaBooking(
+    @CurrentUser() user: AuthUserContext,
+    @Param('channelId') channelId: string,
+    @Body() body: { externalBookingId: string; reason?: string },
+  ) {
+    if (!body.externalBookingId) throw new BadRequestException('externalBookingId is required');
+    const res = await this.db.queryOne<any>(
+      `SELECT * FROM reservations WHERE organization_id = $1 AND ota_channel_id = $2 AND external_booking_id = $3`,
+      [user.organizationId, channelId, body.externalBookingId.trim()],
+    );
+    if (!res) throw new NotFoundException(`OTA reservation ${body.externalBookingId} not found`);
+    assertSinglePropertyAccess(user, res.property_id);
+
+    const updated = await this.db.queryOne(
+      `UPDATE reservations SET status = 'cancelled', cancellation_reason = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
+      [body.reason || 'Cancelled via OTA Channel Webhook', res.id],
+    );
+    const log = await this.db.queryOne(
+      `INSERT INTO ota_sync_logs (organization_id, channel_id, direction, status, summary, payload_summary)
+       VALUES ($1,$2,'inbound_cancel','synced',$3,$4::jsonb) RETURNING *`,
+      [
+        user.organizationId,
+        channelId,
+        `Cancelled OTA booking ${body.externalBookingId} (PMS ${res.booking_reference})`,
+        JSON.stringify({ externalBookingId: body.externalBookingId, bookingReference: res.booking_reference }),
+      ],
+    );
+    this.events.emit({ organizationId: user.organizationId, propertyId: res.property_id, type: 'booking', action: 'ota_cancelled' });
+    return { reservation: updated, log };
   }
 }

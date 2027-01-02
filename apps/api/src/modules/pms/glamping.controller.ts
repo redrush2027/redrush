@@ -130,7 +130,15 @@ export class GlampingController {
         [user.organizationId, pids],
       ),
       this.db.query(
-        `SELECT * FROM b2b_partners WHERE organization_id = $1 AND status = 'active' ORDER BY name ASC`,
+        `SELECT bp.*,
+                (SELECT COUNT(*)::int FROM reservations r WHERE r.b2b_partner_id = bp.id AND r.status NOT IN ('cancelled','no_show')) AS bookings_count,
+                (SELECT COALESCE(SUM(r.total_amount), 0) FROM reservations r WHERE r.b2b_partner_id = bp.id AND r.status NOT IN ('cancelled','no_show')) AS gross_revenue,
+                (SELECT COALESCE(SUM(r.commission_amount), 0) FROM reservations r WHERE r.b2b_partner_id = bp.id AND r.status NOT IN ('cancelled','no_show')) AS commission_total,
+                (SELECT COALESCE(SUM(ba.allotted_count), 0)::int FROM b2b_allotments ba WHERE ba.partner_id = bp.id AND ba.status = 'active') AS active_allotted,
+                (SELECT COALESCE(SUM(ba.sold_count), 0)::int FROM b2b_allotments ba WHERE ba.partner_id = bp.id AND ba.status = 'active') AS active_sold
+         FROM b2b_partners bp
+         WHERE bp.organization_id = $1
+         ORDER BY bp.status ASC, bp.name ASC`,
         [user.organizationId],
       ),
       this.db.query(
@@ -468,6 +476,92 @@ export class GlampingController {
     return { partner: row };
   }
 
+  @Patch('pms/b2b/partners/:id')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('pms:edit')
+  @ApiBearerAuth()
+  async updateB2bPartner(
+    @CurrentUser() user: AuthUserContext,
+    @Param('id') id: string,
+    @Body() body: { name?: string; contactName?: string; phone?: string; email?: string; commissionPercent?: number; status?: 'active' | 'inactive' },
+  ) {
+    const updated = await this.db.queryOne(
+      `UPDATE b2b_partners
+       SET name = COALESCE($1, name),
+           contact_name = COALESCE($2, contact_name),
+           phone = COALESCE($3, phone),
+           email = COALESCE($4, email),
+           commission_percent = COALESCE($5, commission_percent),
+           status = COALESCE($6, status)
+       WHERE id = $7 AND organization_id = $8
+       RETURNING *`,
+      [
+        body.name?.trim() ?? null,
+        body.contactName ?? null,
+        body.phone ?? null,
+        body.email ?? null,
+        body.commissionPercent !== undefined ? Number(body.commissionPercent) : null,
+        body.status ?? null,
+        id,
+        user.organizationId,
+      ],
+    );
+    if (!updated) throw new NotFoundException('B2B partner not found');
+    return { partner: updated };
+  }
+
+  @Get('pms/b2b/partners/:id/ledger')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('pms:view')
+  @ApiBearerAuth()
+  async getB2bPartnerLedger(@CurrentUser() user: AuthUserContext, @Param('id') id: string) {
+    const partner = await this.db.queryOne<any>(
+      `SELECT * FROM b2b_partners WHERE id = $1 AND organization_id = $2`,
+      [id, user.organizationId],
+    );
+    if (!partner) throw new NotFoundException('B2B partner not found');
+
+    const [bookings, allotments] = await Promise.all([
+      this.db.query(
+        `SELECT r.id, r.booking_reference, r.check_in_date, r.check_out_date, r.status,
+                r.subtotal_amount, r.tax_amount, r.total_amount, r.advance_paid, r.balance_due,
+                r.commission_amount, r.b2b_allotment_id,
+                g.full_name AS guest_name, g.mobile AS guest_mobile, p.name AS property_name
+         FROM reservations r
+         JOIN guests g ON g.id = r.guest_id
+         JOIN properties p ON p.id = r.property_id
+         WHERE r.organization_id = $1 AND r.b2b_partner_id = $2
+         ORDER BY r.created_at DESC LIMIT 100`,
+        [user.organizationId, id],
+      ),
+      this.db.query(
+        `SELECT ba.*, rc.name AS category_name, p.name AS property_name
+         FROM b2b_allotments ba
+         JOIN room_categories rc ON rc.id = ba.category_id
+         JOIN properties p ON p.id = ba.property_id
+         WHERE ba.organization_id = $1 AND ba.partner_id = $2
+         ORDER BY ba.created_at DESC`,
+        [user.organizationId, id],
+      ),
+    ]);
+
+    const activeBookings = bookings.rows.filter((b: any) => !['cancelled', 'no_show'].includes(b.status));
+    const grossPaise = activeBookings.reduce((s: number, b: any) => s + toPaise(b.total_amount), 0);
+    const commPaise = activeBookings.reduce((s: number, b: any) => s + toPaise(b.commission_amount), 0);
+
+    return {
+      partner,
+      summary: {
+        activeBookings: activeBookings.length,
+        grossRevenue: formatMoney(grossPaise),
+        commissionTotal: formatMoney(commPaise),
+        netPayableToResort: formatMoney(Math.max(0, grossPaise - commPaise)),
+      },
+      bookings: bookings.rows,
+      allotments: allotments.rows,
+    };
+  }
+
   @Post('pms/b2b/allotments')
   @UseGuards(JwtAuthGuard, PermissionsGuard)
   @RequirePermissions('pms:create')
@@ -489,6 +583,24 @@ export class GlampingController {
     const propertyId = assertSinglePropertyAccess(user, body.propertyId);
     if (!body.partnerId || !body.categoryId || !body.allottedCount || body.allottedCount <= 0) {
       throw new BadRequestException('partnerId, categoryId, and positive allottedCount are required');
+    }
+    if (!body.startDate || !body.endDate || body.endDate <= body.startDate) {
+      throw new BadRequestException('endDate must be strictly after startDate');
+    }
+    const catCap = await this.db.queryOne<{ accommodation_type: string; total_units: number; existing_allotted: number }>(
+      `SELECT
+         (SELECT accommodation_type FROM room_categories WHERE id = $1) AS accommodation_type,
+         (SELECT COUNT(*)::int FROM rooms WHERE category_id = $1 AND property_id = $2 AND COALESCE(is_archived, FALSE) = FALSE AND COALESCE(is_active, TRUE) = TRUE AND operational_status <> 'out_of_service') AS total_units,
+         (SELECT COALESCE(SUM(GREATEST(0, allotted_count - sold_count)), 0)::int FROM b2b_allotments
+          WHERE category_id = $1 AND property_id = $2 AND status = 'active'
+            AND start_date < $4::date AND end_date > $3::date) AS existing_allotted`,
+      [body.categoryId, propertyId, body.startDate, body.endDate],
+    );
+    const maxAllowed = Math.max(0, (catCap?.total_units || 0) - (catCap?.existing_allotted || 0));
+    if (catCap?.accommodation_type !== 'tent' && Number(body.allottedCount) > maxAllowed) {
+      throw new BadRequestException(
+        `Cannot allot ${body.allottedCount} unit(s): only ${maxAllowed} unallotted active unit(s) available in this category for ${body.startDate} to ${body.endDate}`,
+      );
     }
     const row = await this.db.queryOne(
       `INSERT INTO b2b_allotments

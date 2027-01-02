@@ -48,6 +48,7 @@ export default function TentsAndGlampingPage() {
   });
 
   const [partnerForm, setPartnerForm] = useState({ name: '', contactName: '', phone: '', commissionPercent: 10 });
+  const [selectedPartnerLedgerId, setSelectedPartnerLedgerId] = useState<string | null>(null);
   const [allotmentForm, setAllotmentForm] = useState({
     partnerId: '',
     categoryId: '',
@@ -77,6 +78,12 @@ export default function TentsAndGlampingPage() {
     queryKey: ['bulk-import-batches', selectedPropertyId],
     queryFn: () => apiFetch(`/pms/bulk-import/batches?propertyId=${selectedPropertyId}`),
     enabled: tab === 'bulk',
+  });
+
+  const { data: partnerLedger } = useQuery({
+    queryKey: ['b2b-partner-ledger', selectedPartnerLedgerId],
+    queryFn: () => apiFetch(`/pms/b2b/partners/${selectedPartnerLedgerId}/ledger`),
+    enabled: Boolean(selectedPartnerLedgerId),
   });
 
   const refresh = () => {
@@ -176,9 +183,11 @@ export default function TentsAndGlampingPage() {
     mutationFn: () => apiFetch('/pms/b2b/partners', { method: 'POST', body: partnerForm }),
     onSuccess: () => {
       refresh();
+      setErrorMsg('');
       setPartnerForm({ name: '', contactName: '', phone: '', commissionPercent: 10 });
       setBanner('B2B Partner added.');
     },
+    onError: (e: any) => setErrorMsg(e.message || 'Failed to add B2B partner'),
   });
 
   const createAllotmentMut = useMutation({
@@ -197,6 +206,7 @@ export default function TentsAndGlampingPage() {
       }),
     onSuccess: () => {
       refresh();
+      setErrorMsg('');
       setBanner('B2B Partner tent allotment blocked successfully.');
     },
     onError: (e: any) => setErrorMsg(e.message),
@@ -459,6 +469,99 @@ export default function TentsAndGlampingPage() {
         {/* TAB 2: B2B PARTNER ALLOTMENTS & SALES */}
         {tab === 'b2b' && (
           <div className="space-y-6">
+            {/* Registered B2B Channel Partners Performance Strip */}
+            {(data?.partners || []).length > 0 && (
+              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                {(data?.partners || []).map((p: any) => (
+                  <div key={p.id} className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col justify-between gap-3">
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="font-bold text-slate-900 text-sm">{p.name}</div>
+                        <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-mono text-[10px] font-bold">
+                          {p.code} · {p.commission_percent}%
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-500 mt-0.5">
+                        {p.contact_name || 'Partner Desk'} {p.phone ? `· ${p.phone}` : ''}
+                      </div>
+                      <div className="grid grid-cols-3 gap-2 mt-3 pt-2 border-t border-slate-100 text-xs">
+                        <div>
+                          <div className="text-[10px] text-slate-400 uppercase">Bookings</div>
+                          <div className="font-mono font-bold text-slate-900">{p.bookings_count ?? 0}</div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-400 uppercase">Revenue</div>
+                          <div className="font-mono font-bold text-emerald-700">{formatINR(p.gross_revenue ?? 0)}</div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-400 uppercase">Allotted</div>
+                          <div className="font-mono font-bold text-[#050A32]">{p.active_sold ?? 0}/{p.active_allotted ?? 0}</div>
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => setSelectedPartnerLedgerId(p.id)}
+                      className="w-full py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-[#050A32]"
+                    >
+                      View Partner Ledger &amp; Bookings
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Selected Partner Commission Ledger Panel */}
+            {selectedPartnerLedgerId && partnerLedger?.partner && (
+              <div className="bg-white rounded-2xl border-2 border-[#050A32] p-5 space-y-4">
+                <div className="flex items-center justify-between border-b pb-3">
+                  <div>
+                    <h3 className="font-bold text-slate-900">
+                      B2B Partner Ledger — {partnerLedger.partner.name} ({partnerLedger.partner.code})
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Active Bookings: <strong>{partnerLedger.summary.activeBookings}</strong> · Gross:{' '}
+                      <strong>{formatINR(partnerLedger.summary.grossRevenue)}</strong> · Commission:{' '}
+                      <strong>{formatINR(partnerLedger.summary.commissionTotal)}</strong> · Net to Resort:{' '}
+                      <strong className="text-emerald-700">{formatINR(partnerLedger.summary.netPayableToResort)}</strong>
+                    </p>
+                  </div>
+                  <button onClick={() => setSelectedPartnerLedgerId(null)}>
+                    <X className="w-4 h-4 text-slate-400" />
+                  </button>
+                </div>
+                {(partnerLedger.bookings || []).length === 0 ? (
+                  <p className="text-xs text-slate-400 py-4 text-center">No PMS reservations linked to this partner yet.</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead className="bg-slate-50 text-left text-slate-500 uppercase">
+                        <tr>
+                          <th className="px-3 py-2">Ref</th>
+                          <th className="px-3 py-2">Guest</th>
+                          <th className="px-3 py-2">Dates</th>
+                          <th className="px-3 py-2">Status</th>
+                          <th className="px-3 py-2 text-right">Total</th>
+                          <th className="px-3 py-2 text-right">Commission</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {partnerLedger.bookings.map((b: any) => (
+                          <tr key={b.id}>
+                            <td className="px-3 py-2 font-mono font-semibold text-[#050A32]">{b.booking_reference}</td>
+                            <td className="px-3 py-2">{b.guest_name}</td>
+                            <td className="px-3 py-2">{formatDate(b.check_in_date)} → {formatDate(b.check_out_date)}</td>
+                            <td className="px-3 py-2 capitalize">{b.status}</td>
+                            <td className="px-3 py-2 text-right font-mono">{formatINR(b.total_amount)}</td>
+                            <td className="px-3 py-2 text-right font-mono text-amber-700">{formatINR(b.commission_amount)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="grid lg:grid-cols-2 gap-6">
               {/* Block Tents for B2B Partner */}
               <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">

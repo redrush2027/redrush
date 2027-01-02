@@ -52,11 +52,78 @@ export default function OperationsAndOtaPage() {
     externalRatePlanId: '',
     notes: '',
   });
+  const [selectedAriChannelId, setSelectedAriChannelId] = useState<string>('');
+  const [otaTestForm, setOtaTestForm] = useState({
+    channelId: '',
+    externalBookingId: `OTA-${Date.now().toString().slice(-6)}`,
+    externalRoomId: '',
+    checkInDate: new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10),
+    checkOutDate: new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10),
+    guestName: '',
+    guestMobile: '',
+  });
+  const [errorMsg, setErrorMsg] = useState('');
 
   const { data: otaData } = useQuery({
     queryKey: ['enterprise-ota', selectedPropertyId],
     queryFn: () => apiFetch(`/enterprise/ota?propertyId=${selectedPropertyId}`),
     enabled: tab === 'ota',
+  });
+
+  const activeAriChannelId = selectedAriChannelId || otaData?.channels?.[0]?.id || '';
+  const { data: ariPreviewData } = useQuery({
+    queryKey: ['enterprise-ota-ari', activeAriChannelId, selectedPropertyId],
+    queryFn: () => apiFetch(`/enterprise/ota/${activeAriChannelId}/ari-preview?propertyId=${selectedPropertyId}`),
+    enabled: tab === 'ota' && Boolean(activeAriChannelId),
+  });
+
+  const updateChannelMut = useMutation({
+    mutationFn: ({ channelId, payload }: { channelId: string; payload: any }) =>
+      apiFetch(`/enterprise/ota/${channelId}`, { method: 'PATCH', body: payload }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['enterprise-ota'] });
+      qc.invalidateQueries({ queryKey: ['enterprise-ota-ari'] });
+      setErrorMsg('');
+      setBanner('OTA channel configuration updated.');
+    },
+    onError: (e: any) => setErrorMsg(e.message || 'Failed to update OTA channel'),
+  });
+
+  const deleteOtaMapMut = useMutation({
+    mutationFn: (id: string) => apiFetch(`/enterprise/ota/mappings/${id}`, { method: 'DELETE' }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['enterprise-ota'] });
+      qc.invalidateQueries({ queryKey: ['enterprise-ota-ari'] });
+      setBanner('OTA room mapping removed.');
+    },
+  });
+
+  const ingestOtaBookingMut = useMutation({
+    mutationFn: () =>
+      apiFetch(`/enterprise/ota/${otaTestForm.channelId}/ingest-booking`, {
+        method: 'POST',
+        body: {
+          externalBookingId: otaTestForm.externalBookingId,
+          externalRoomId: otaTestForm.externalRoomId,
+          checkInDate: otaTestForm.checkInDate,
+          checkOutDate: otaTestForm.checkOutDate,
+          guestName: otaTestForm.guestName,
+          guestMobile: otaTestForm.guestMobile,
+        },
+      }),
+    onSuccess: (res: any) => {
+      qc.invalidateQueries({ queryKey: ['enterprise-ota'] });
+      qc.invalidateQueries({ queryKey: ['enterprise-ota-ari'] });
+      qc.invalidateQueries({ queryKey: ['reservations'] });
+      setErrorMsg('');
+      setOtaTestForm((f) => ({ ...f, externalBookingId: `OTA-${Date.now().toString().slice(-6)}`, guestName: '', guestMobile: '' }));
+      setBanner(
+        res.idempotentHit
+          ? `Idempotent hit: OTA booking already synced as PMS ${res.reservation.booking_reference}.`
+          : `Inbound OTA booking synced to PMS ${res.reservation.booking_reference} (Unit ${res.room?.room_number}).`,
+      );
+    },
+    onError: (e: any) => setErrorMsg(e.message || 'Inbound OTA booking sync failed'),
   });
 
   const { data: yieldData } = useQuery({
@@ -212,6 +279,11 @@ export default function OperationsAndOtaPage() {
             <CheckCircle2 className="w-4 h-4 shrink-0" /> {banner}
           </div>
         )}
+        {errorMsg && (
+          <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-red-800">
+            {errorMsg}
+          </div>
+        )}
 
         {/* TAB 1: OTA CHANNEL MANAGER HUB */}
         {tab === 'ota' && (
@@ -219,31 +291,119 @@ export default function OperationsAndOtaPage() {
             <div className="grid md:grid-cols-2 gap-4">
               {(otaData?.channels || []).map((ch: any) => (
                 <div key={ch.id} className="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col justify-between gap-4">
-                  <div>
+                  <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <h3 className="font-bold text-slate-900">{ch.display_name}</h3>
-                      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase bg-amber-50 text-amber-800">
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase ${
+                          ch.status === 'connected' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'
+                        }`}
+                      >
                         {ch.status.replace(/_/g, ' ')}
                       </span>
                     </div>
-                    <p className="text-xs text-slate-500 mt-1">{ch.last_message}</p>
-                    <div className="text-xs font-mono text-slate-600 mt-2">
-                      Default Channel Markup: <strong>+{ch.rate_markup_percent}%</strong>
+                    <p className="text-xs text-slate-500">{ch.last_message}</p>
+                    <div className="flex flex-wrap items-center gap-3 text-xs font-mono text-slate-600">
+                      <span>Markup: <strong>+{ch.rate_markup_percent}%</strong></span>
+                      <span>Commission: <strong>{ch.commission_percent ?? ch.rate_markup_percent}%</strong></span>
+                      {ch.config_public?.hotelCode && (
+                        <span>Hotel ID: <strong className="text-[#050A32]">{ch.config_public.hotelCode}</strong></span>
+                      )}
                     </div>
                   </div>
-                  <div className="flex items-center justify-between pt-3 border-t border-slate-100">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100">
                     <span className="text-[11px] text-slate-400">
-                      {ch.last_sync_at ? `Last check: ${new Date(ch.last_sync_at).toLocaleTimeString()}` : 'Never synced'}
+                      {ch.last_sync_at ? `Last sync: ${new Date(ch.last_sync_at).toLocaleTimeString()}` : 'Never synced'}
                     </span>
-                    <button
-                      onClick={() => syncOtaMut.mutate(ch.id)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#050A32] text-white text-xs font-semibold"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" /> Test ARI Push
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() => {
+                          const hotelCode = window.prompt(`Enter ${ch.display_name} Hotel / Property Code (leave blank to disconnect):`, ch.config_public?.hotelCode || '');
+                          if (hotelCode === null) return;
+                          const markup = window.prompt(`Rate Markup % for ${ch.display_name}:`, String(ch.rate_markup_percent));
+                          updateChannelMut.mutate({
+                            channelId: ch.id,
+                            payload: {
+                              rateMarkupPercent: markup ? Number(markup) : undefined,
+                              configPublic: { hotelCode: hotelCode.trim() },
+                            },
+                          });
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        Configure
+                      </button>
+                      <button
+                        onClick={() => {
+                          setSelectedAriChannelId(ch.id);
+                          syncOtaMut.mutate(ch.id);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#050A32] text-white text-xs font-semibold"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" /> Sync ARI
+                      </button>
+                    </div>
                   </div>
                 </div>
               ))}
+            </div>
+
+            {/* Live ARI Availability & Rate Preview Matrix */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">Live PMS → OTA ARI Availability &amp; Rate Preview</h3>
+                  <p className="text-[11px] text-slate-500">
+                    Real-time net availability (Total − Booked − Blocked − B2B Allotted) with dynamic yield &amp; channel markup.
+                  </p>
+                </div>
+                <select
+                  value={activeAriChannelId}
+                  onChange={(e) => setSelectedAriChannelId(e.target.value)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold"
+                >
+                  {(otaData?.channels || []).map((ch: any) => (
+                    <option key={ch.id} value={ch.id}>{ch.display_name}</option>
+                  ))}
+                </select>
+              </div>
+              {(ariPreviewData?.items || []).length === 0 ? (
+                <p className="text-xs text-slate-400 py-4 text-center">
+                  Map at least one PMS category or unit below to preview live ARI availability and OTA sell rates.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-50 text-left text-slate-500 uppercase">
+                      <tr>
+                        <th className="px-3 py-2">PMS Category / Unit</th>
+                        <th className="px-3 py-2">OTA Room ID</th>
+                        <th className="px-3 py-2 text-right">Net Avail</th>
+                        <th className="px-3 py-2 text-right">Base Rate</th>
+                        <th className="px-3 py-2 text-right">Yield Adj</th>
+                        <th className="px-3 py-2 text-right">OTA Sell Rate</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {ariPreviewData.items.map((it: any) => (
+                        <tr key={it.mappingId}>
+                          <td className="px-3 py-2 font-semibold text-slate-900">
+                            {it.unitName || it.categoryName}
+                            <div className="text-[10px] text-slate-400">
+                              Total {it.totalUnits} · Booked {it.bookedUnits} · Blocked {it.blockedUnits} · B2B {it.b2bReservedUnits}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 font-mono">{it.externalRoomId}</td>
+                          <td className="px-3 py-2 text-right font-mono font-bold text-emerald-700">{it.netAvailable}</td>
+                          <td className="px-3 py-2 text-right font-mono">{formatINR(it.baseRate)}</td>
+                          <td className="px-3 py-2 text-right font-mono">{it.yieldAdjustmentPercent >= 0 ? '+' : ''}{it.yieldAdjustmentPercent}%</td>
+                          <td className="px-3 py-2 text-right font-mono font-bold text-[#F00018]">{formatINR(it.otaSellRate)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
 
             {/* Category & Unit Level OTA Mapping Structure (Preparation Only) */}
@@ -337,6 +497,7 @@ export default function OperationsAndOtaPage() {
                         <th className="px-3 py-2">PMS Category / Unit</th>
                         <th className="px-3 py-2">OTA Property</th>
                         <th className="px-3 py-2">OTA Room ID</th>
+                        <th className="px-3 py-2 text-right">Action</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -349,6 +510,114 @@ export default function OperationsAndOtaPage() {
                           </td>
                           <td className="px-3 py-2 font-mono">{m.ota_property_id || '—'}</td>
                           <td className="px-3 py-2 font-mono text-[#050A32] font-semibold">{m.external_room_id}</td>
+                          <td className="px-3 py-2 text-right">
+                            <button
+                              onClick={() => deleteOtaMapMut.mutate(m.id)}
+                              className="text-red-600 hover:underline font-semibold"
+                            >
+                              Remove
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+
+            {/* Inbound OTA Booking Sync Tester & Sync Activity Logs */}
+            <div className="grid lg:grid-cols-5 gap-5">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  ingestOtaBookingMut.mutate();
+                }}
+                className="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5 space-y-3"
+              >
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">Test Inbound OTA → PMS Booking Sync</h3>
+                  <p className="text-[11px] text-slate-500">
+                    Simulates an OTA webhook booking: resolves mapping, checks room conflicts, allocates a PMS unit, and logs commission.
+                  </p>
+                </div>
+                <select
+                  required
+                  value={otaTestForm.channelId}
+                  onChange={(e) => setOtaTestForm({ ...otaTestForm, channelId: e.target.value, externalRoomId: '' })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs"
+                >
+                  <option value="">Select OTA Channel *</option>
+                  {(otaData?.channels || []).map((ch: any) => (
+                    <option key={ch.id} value={ch.id}>{ch.display_name}</option>
+                  ))}
+                </select>
+                <select
+                  required
+                  value={otaTestForm.externalRoomId}
+                  onChange={(e) => setOtaTestForm({ ...otaTestForm, externalRoomId: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono"
+                >
+                  <option value="">Select Mapped OTA Room ID *</option>
+                  {(otaData?.mappings || [])
+                    .filter((m: any) => !otaTestForm.channelId || m.channel_id === otaTestForm.channelId)
+                    .map((m: any) => (
+                      <option key={m.id} value={m.external_room_id}>
+                        {m.external_room_id} → {m.unit_display_name || m.category_name}
+                      </option>
+                    ))}
+                </select>
+                <input
+                  required
+                  placeholder="External OTA Booking ID *"
+                  value={otaTestForm.externalBookingId}
+                  onChange={(e) => setOtaTestForm({ ...otaTestForm, externalBookingId: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono"
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <input type="date" required value={otaTestForm.checkInDate} onChange={(e) => setOtaTestForm({ ...otaTestForm, checkInDate: e.target.value })} className="px-2.5 py-2 rounded-lg border border-slate-300 text-xs" />
+                  <input type="date" required value={otaTestForm.checkOutDate} onChange={(e) => setOtaTestForm({ ...otaTestForm, checkOutDate: e.target.value })} className="px-2.5 py-2 rounded-lg border border-slate-300 text-xs" />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <input required placeholder="Guest Name *" value={otaTestForm.guestName} onChange={(e) => setOtaTestForm({ ...otaTestForm, guestName: e.target.value })} className="px-2.5 py-2 rounded-lg border border-slate-300 text-xs" />
+                  <input required placeholder="Guest Mobile *" value={otaTestForm.guestMobile} onChange={(e) => setOtaTestForm({ ...otaTestForm, guestMobile: e.target.value })} className="px-2.5 py-2 rounded-lg border border-slate-300 text-xs" />
+                </div>
+                <button
+                  type="submit"
+                  disabled={ingestOtaBookingMut.isPending}
+                  className="w-full py-2.5 rounded-xl bg-[#050A32] text-white text-xs font-bold"
+                >
+                  {ingestOtaBookingMut.isPending ? 'Syncing Booking...' : 'Ingest Inbound OTA Booking into PMS'}
+                </button>
+              </form>
+
+              <div className="lg:col-span-3 bg-white rounded-2xl border border-slate-200 p-5 overflow-x-auto">
+                <h3 className="font-bold text-slate-900 text-sm mb-3">OTA Sync Activity Logs</h3>
+                {(otaData?.logs || []).length === 0 ? (
+                  <p className="text-xs text-slate-400 py-8 text-center">No OTA sync activity logged yet.</p>
+                ) : (
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-50 text-left text-slate-500 uppercase">
+                      <tr>
+                        <th className="px-3 py-2">Time</th>
+                        <th className="px-3 py-2">Channel</th>
+                        <th className="px-3 py-2">Direction</th>
+                        <th className="px-3 py-2">Status</th>
+                        <th className="px-3 py-2">Summary</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {(otaData?.logs || []).map((l: any) => (
+                        <tr key={l.id}>
+                          <td className="px-3 py-2 font-mono text-slate-500 whitespace-nowrap">{new Date(l.created_at).toLocaleTimeString()}</td>
+                          <td className="px-3 py-2 font-semibold">{l.channel_name}</td>
+                          <td className="px-3 py-2 font-mono text-[11px]">{l.direction}</td>
+                          <td className="px-3 py-2">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${l.status === 'synced' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}>
+                              {l.status.replace(/_/g, ' ')}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 text-slate-600">{l.summary}</td>
                         </tr>
                       ))}
                     </tbody>

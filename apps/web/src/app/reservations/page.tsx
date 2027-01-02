@@ -252,7 +252,19 @@ export default function ReservationsPage() {
                     <tr key={r.id} className="hover:bg-slate-50">
                       <td className="px-4 py-3 font-mono font-semibold text-[#050A32]">
                         {r.booking_reference}
-                        <div className="text-[11px] font-sans font-normal text-slate-400 uppercase">{r.source}</div>
+                        <div className="text-[11px] font-sans font-normal text-slate-400 uppercase">
+                          {r.source?.replace(/_/g, ' ')}
+                        </div>
+                        {r.b2b_partner_name && (
+                          <div className="text-[10px] font-sans font-semibold text-indigo-700">
+                            B2B: {r.b2b_partner_name}
+                          </div>
+                        )}
+                        {r.ota_channel_name && (
+                          <div className="text-[10px] font-sans font-semibold text-amber-700">
+                            OTA: {r.ota_channel_name}{r.external_booking_id ? ` (${r.external_booking_id})` : ''}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         <div className="font-medium text-slate-900">{r.guest_name}</div>
@@ -436,6 +448,11 @@ export default function ReservationsPage() {
                     <option value="walk_in">Walk-in</option>
                     <option value="phone">Phone</option>
                     <option value="whatsapp">WhatsApp</option>
+                    <option value="b2b_partner">B2B Channel Partner</option>
+                    <option value="ota_makemytrip">OTA — MakeMyTrip / Goibibo</option>
+                    <option value="ota_booking_com">OTA — Booking.com</option>
+                    <option value="ota_agoda">OTA — Agoda</option>
+                    <option value="ota_airbnb">OTA — Airbnb</option>
                   </select>
                 </div>
                 <div>

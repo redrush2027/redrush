@@ -27,6 +27,10 @@ export default function PosPage() {
   const [paymentMethod, setPaymentMethod] = useState('upi');
   const [discountAmount, setDiscountAmount] = useState(0);
   const [cart, setCart] = useState<CartItem[]>([]);
+  const [activeTabOrderId, setActiveTabOrderId] = useState<string | null>(null);
+  const [settleTableOrder, setSettleTableOrder] = useState<any>(null);
+  const [settleMethod, setSettleMethod] = useState('upi');
+  const [settleReservationId, setSettleReservationId] = useState('');
   const [lastOrderResult, setLastOrderResult] = useState<any>(null);
   const [viewInvoiceId, setViewInvoiceId] = useState<string | null>(null);
   const [refundReason, setRefundReason] = useState('');
@@ -87,12 +91,54 @@ export default function PosPage() {
       setCart([]);
       setCustomerName('');
       setDiscountAmount(0);
+      setActiveTabOrderId(null);
       setErrorMsg('');
+      qc.invalidateQueries({ queryKey: ['pos-outlets'] });
       qc.invalidateQueries({ queryKey: ['pos-invoices'] });
       qc.invalidateQueries({ queryKey: ['dashboard-summary'] });
       qc.invalidateQueries({ queryKey: ['kot-orders'] });
+      qc.invalidateQueries({ queryKey: ['front-desk-res'] });
+      qc.invalidateQueries({ queryKey: ['guest-folio'] });
     },
     onError: (err: any) => setErrorMsg(err.message || 'Order failed'),
+  });
+
+  const addItemsMut = useMutation({
+    mutationFn: ({ orderId, items }: { orderId: string; items: Array<{ productId: string; quantity: number }> }) =>
+      apiFetch(`/pos/orders/${orderId}/items`, { method: 'POST', body: { items } }),
+    onSuccess: (res: any) => {
+      setLastOrderResult(res);
+      setCart([]);
+      setActiveTabOrderId(null);
+      setErrorMsg('');
+      qc.invalidateQueries({ queryKey: ['pos-outlets'] });
+      qc.invalidateQueries({ queryKey: ['pos-invoices'] });
+      qc.invalidateQueries({ queryKey: ['kot-orders'] });
+    },
+    onError: (err: any) => setErrorMsg(err.message || 'Failed to add items to open tab'),
+  });
+
+  const settleOrderMut = useMutation({
+    mutationFn: () =>
+      apiFetch(`/pos/orders/${settleTableOrder.active_order_id}/settle`, {
+        method: 'POST',
+        body:
+          settleMethod === 'room_charge'
+            ? { postToRoomFolio: true, reservationId: settleReservationId }
+            : { payments: [{ amount: Number(settleTableOrder.active_order_total), method: settleMethod }] },
+      }),
+    onSuccess: (res: any) => {
+      setLastOrderResult(res);
+      setSettleTableOrder(null);
+      setSettleReservationId('');
+      setErrorMsg('');
+      qc.invalidateQueries({ queryKey: ['pos-outlets'] });
+      qc.invalidateQueries({ queryKey: ['pos-invoices'] });
+      qc.invalidateQueries({ queryKey: ['dashboard-summary'] });
+      qc.invalidateQueries({ queryKey: ['front-desk-res'] });
+      qc.invalidateQueries({ queryKey: ['guest-folio'] });
+    },
+    onError: (err: any) => setErrorMsg(err.message || 'Failed to settle table tab'),
   });
 
   const products = productsData?.products || [];
@@ -110,6 +156,11 @@ export default function PosPage() {
   }, [products, selectedCategory, search]);
 
   const addToCart = (product: any) => {
+    setErrorMsg('');
+    if (cart.length > 0 && cart[0].product.property_id !== product.property_id) {
+      setErrorMsg('Cannot mix items from different properties in the same order. Please settle or clear the current cart first.');
+      return;
+    }
     setCart((prev) => {
       const idx = prev.findIndex((i) => i.product.id === product.id);
       if (idx >= 0) {
@@ -156,23 +207,41 @@ export default function PosPage() {
   const handleCheckout = () => {
     if (cart.length === 0) return;
     setErrorMsg('');
+    if (activeTabOrderId) {
+      addItemsMut.mutate({
+        orderId: activeTabOrderId,
+        items: cart.map((c) => ({ productId: c.product.id, quantity: c.quantity })),
+      });
+      return;
+    }
     const firstProd = cart[0].product;
     const isRoomCharge = paymentMethod === 'room_charge';
+    const isOpenTab = paymentMethod === 'open_tab';
     if (isRoomCharge && !reservationId) {
       setErrorMsg('Please select an active in-house guest stay to post a Room Charge.');
       return;
     }
+    if (paymentMethod === 'wallet' && !reservationId) {
+      setErrorMsg('Please link an in-house guest stay to charge their Cashless Guest Wallet.');
+      return;
+    }
+    const selectedStay = inHouseStays.find((r: any) => r.id === reservationId);
     createOrderMut.mutate({
       propertyId: firstProd.property_id,
       outletId: firstProd.outlet_id,
       orderType,
       tableId: tableId || undefined,
-      customerName: customerName.trim() || undefined,
+      customerName: customerName.trim() || selectedStay?.guest_name || undefined,
       reservationId: reservationId || undefined,
+      guestId: selectedStay?.guest_id || undefined,
+      roomId: selectedStay?.rooms?.[0]?.roomId || undefined,
       discountAmount,
       postToRoomFolio: isRoomCharge,
       items: cart.map((c) => ({ productId: c.product.id, quantity: c.quantity })),
-      payments: isRoomCharge ? [] : [{ amount: Number(cartSummary.net.toFixed(2)), method: paymentMethod }],
+      payments:
+        isRoomCharge || isOpenTab
+          ? []
+          : [{ amount: Number(cartSummary.net.toFixed(2)), method: paymentMethod }],
     });
   };
 
@@ -219,6 +288,94 @@ export default function PosPage() {
             >
               <Printer className="w-3.5 h-3.5" /> Print Receipt
             </button>
+          </div>
+        )}
+
+        {/* Live Restaurant Table Floor Strip */}
+        {tables.length > 0 && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                Restaurant Tables — Live Floor Status ({tables.filter((t: any) => t.active_order_id).length} Occupied / {tables.length} Total)
+              </div>
+              {activeTabOrderId && (
+                <button
+                  onClick={() => setActiveTabOrderId(null)}
+                  className="text-xs font-semibold text-[#F00018] hover:underline"
+                >
+                  Cancel Add-to-Tab Mode
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {tables.map((t: any) => {
+                const isOccupied = Boolean(t.active_order_id);
+                const isAddingHere = activeTabOrderId && activeTabOrderId === t.active_order_id;
+                return (
+                  <div
+                    key={t.id}
+                    className={`rounded-xl border px-3 py-2 text-xs flex items-center gap-2.5 ${
+                      isAddingHere
+                        ? 'border-[#F00018] bg-red-50'
+                        : isOccupied
+                          ? 'border-amber-300 bg-amber-50/70'
+                          : tableId === t.id
+                            ? 'border-[#050A32] bg-slate-100'
+                            : 'border-slate-200 bg-white'
+                    }`}
+                  >
+                    <div>
+                      <div className="font-bold text-slate-900">
+                        {t.table_number}{' '}
+                        <span className={`ml-1 text-[10px] uppercase ${isOccupied ? 'text-amber-700' : 'text-emerald-600'}`}>
+                          {isOccupied ? 'Occupied' : 'Free'}
+                        </span>
+                      </div>
+                      {isOccupied && (
+                        <div className="text-[11px] font-mono text-slate-600">
+                          {t.active_order_number} · {formatINR(t.active_order_total)}
+                        </div>
+                      )}
+                    </div>
+                    {isOccupied ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          onClick={() => {
+                            setOrderType('dine_in');
+                            setTableId(t.id);
+                            setActiveTabOrderId(t.active_order_id);
+                          }}
+                          className="px-2 py-1 rounded-lg bg-[#050A32] text-white text-[10px] font-bold"
+                        >
+                          + Add
+                        </button>
+                        <button
+                          onClick={() => {
+                            setSettleTableOrder(t);
+                            setSettleMethod('upi');
+                            setSettleReservationId(t.active_order_reservation_id || '');
+                          }}
+                          className="px-2 py-1 rounded-lg bg-emerald-600 text-white text-[10px] font-bold"
+                        >
+                          Settle
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        onClick={() => {
+                          setOrderType('dine_in');
+                          setTableId(t.id);
+                          setActiveTabOrderId(null);
+                        }}
+                        className="px-2 py-1 rounded-lg border border-slate-300 text-[10px] font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        Seat
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
 
@@ -347,13 +504,22 @@ export default function PosPage() {
               className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs"
             />
 
-            {paymentMethod === 'room_charge' && (
+            {(paymentMethod === 'room_charge' || paymentMethod === 'wallet') && (
               <select
                 value={reservationId}
-                onChange={(e) => setReservationId(e.target.value)}
+                onChange={(e) => {
+                  const rid = e.target.value;
+                  setReservationId(rid);
+                  const stay = inHouseStays.find((s: any) => s.id === rid);
+                  if (stay && !customerName) setCustomerName(stay.guest_name || '');
+                }}
                 className="w-full px-3 py-2 rounded-lg border border-amber-300 bg-amber-50 text-xs font-semibold"
               >
-                <option value="">Select Active Guest Stay for Room Charge...</option>
+                <option value="">
+                  {paymentMethod === 'wallet'
+                    ? 'Select In-House Guest for Cashless Wallet...'
+                    : 'Select Active Guest Stay for Room Charge...'}
+                </option>
                 {inHouseStays.map((r: any) => (
                   <option key={r.id} value={r.id}>
                     Room {r.rooms?.[0]?.roomNumber} · {r.guest_name} ({r.booking_reference})
@@ -425,38 +591,45 @@ export default function PosPage() {
             </div>
 
             {/* Payment Method */}
-            <div className="grid grid-cols-3 gap-1.5">
-              {[
-                { id: 'upi', label: 'UPI' },
-                { id: 'card', label: 'Card' },
-                { id: 'cash', label: 'Cash' },
-                { id: 'room_charge', label: 'Room Charge' },
-                { id: 'bank_transfer', label: 'Bank' },
-              ].map((m) => (
-                <button
-                  key={m.id}
-                  onClick={() => setPaymentMethod(m.id)}
-                  className={`py-2 px-2 rounded-lg text-xs font-semibold border transition ${
-                    paymentMethod === m.id
-                      ? 'bg-[#050A32] text-white border-[#050A32]'
-                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                  }`}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
+            {!activeTabOrderId && (
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  { id: 'upi', label: 'UPI' },
+                  { id: 'card', label: 'Card' },
+                  { id: 'cash', label: 'Cash' },
+                  { id: 'room_charge', label: 'Room Charge' },
+                  { id: 'wallet', label: 'Guest Wallet' },
+                  { id: 'open_tab', label: 'Open Table Tab' },
+                ].map((m) => (
+                  <button
+                    key={m.id}
+                    onClick={() => setPaymentMethod(m.id)}
+                    className={`py-2 px-2 rounded-lg text-xs font-semibold border transition ${
+                      paymentMethod === m.id
+                        ? 'bg-[#050A32] text-white border-[#050A32]'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            )}
 
             <button
               onClick={handleCheckout}
-              disabled={cart.length === 0 || createOrderMut.isPending}
+              disabled={cart.length === 0 || createOrderMut.isPending || addItemsMut.isPending}
               className="w-full py-3 rounded-xl bg-[#F00018] hover:bg-[#d10015] text-white font-bold text-sm transition disabled:opacity-50"
             >
-              {createOrderMut.isPending
+              {createOrderMut.isPending || addItemsMut.isPending
                 ? 'Processing...'
-                : paymentMethod === 'room_charge'
-                ? 'Post to Guest Room Folio'
-                : `Settle ${formatINR(cartSummary.net)} & Generate Bill`}
+                : activeTabOrderId
+                  ? `Add Items to Open Table Tab (${formatINR(cartSummary.net)})`
+                  : paymentMethod === 'open_tab'
+                    ? `Open Running Table Tab & Send KOT`
+                    : paymentMethod === 'room_charge'
+                      ? 'Post to Guest Room Folio'
+                      : `Settle ${formatINR(cartSummary.net)} & Generate Bill`}
             </button>
           </div>
         </div>
@@ -507,6 +680,75 @@ export default function PosPage() {
           </div>
         </div>
       </div>
+
+      {/* Settle Open Restaurant Table Tab Modal */}
+      {settleTableOrder && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b pb-3">
+              <div>
+                <h3 className="font-bold text-slate-900">
+                  Settle Table {settleTableOrder.table_number} — {settleTableOrder.active_order_number}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Running Total: <strong className="font-mono text-[#050A32]">{formatINR(settleTableOrder.active_order_total)}</strong>
+                </p>
+              </div>
+              <button onClick={() => setSettleTableOrder(null)}>
+                <X className="w-4 h-4 text-slate-400" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {[
+                { id: 'upi', label: 'UPI' },
+                { id: 'card', label: 'Card' },
+                { id: 'cash', label: 'Cash' },
+                { id: 'room_charge', label: 'Post to Room Folio' },
+              ].map((m) => (
+                <button
+                  key={m.id}
+                  onClick={() => setSettleMethod(m.id)}
+                  className={`py-2 px-3 rounded-lg text-xs font-semibold border ${
+                    settleMethod === m.id ? 'bg-[#050A32] text-white border-[#050A32]' : 'bg-slate-50 text-slate-700 border-slate-200'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            {settleMethod === 'room_charge' && (
+              <select
+                value={settleReservationId}
+                onChange={(e) => setSettleReservationId(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-amber-300 bg-amber-50 text-xs font-semibold"
+              >
+                <option value="">Select Checked-In Guest Stay *</option>
+                {inHouseStays.map((r: any) => (
+                  <option key={r.id} value={r.id}>
+                    Room {r.rooms?.[0]?.roomNumber} · {r.guest_name} ({r.booking_reference})
+                  </option>
+                ))}
+              </select>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button onClick={() => setSettleTableOrder(null)} className="px-4 py-2 rounded-lg border text-xs">
+                Cancel
+              </button>
+              <button
+                onClick={() => settleOrderMut.mutate()}
+                disabled={settleOrderMut.isPending || (settleMethod === 'room_charge' && !settleReservationId)}
+                className="px-4 py-2 rounded-lg bg-[#F00018] text-white text-xs font-bold disabled:opacity-50"
+              >
+                {settleOrderMut.isPending
+                  ? 'Settling...'
+                  : settleMethod === 'room_charge'
+                    ? 'Post Tab to Guest Folio & Free Table'
+                    : `Collect ${formatINR(settleTableOrder.active_order_total)} & Free Table`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* F4: Red Rush Branded Printable GST Tax Invoice + Refund Modal */}
       {viewInvoiceId && invoiceDetail?.invoice && (
